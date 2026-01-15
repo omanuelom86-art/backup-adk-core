@@ -377,6 +377,31 @@ _AGENT_ENGINE_CLASS_METHODS = [
 ]
 
 
+def _resolve_param_from_env(
+    param_value: Optional[str],
+    env_var_name: str,
+    param_name: str,
+    env_vars: dict[str, str],
+    env_file: str,
+) -> Optional[str]:
+    """Resolves a parameter from environment variables, with CLI precedence."""
+    if env_var_name in env_vars:
+        env_value = env_vars.pop(env_var_name)
+        if env_value:
+            if param_value:
+                click.secho(
+                    f'Ignoring {env_var_name} in {env_file} as `--{param_name}` '
+                    'was explicitly passed and takes precedence.',
+                    fg='yellow',
+                )
+            else:
+                param_value = env_value
+                click.echo(
+                    f'{param_name}={param_value} set by {env_var_name} in {env_file}'
+                )
+    return param_value
+
+
 def _resolve_project(project_in_option: Optional[str]) -> str:
   if project_in_option:
     return project_in_option
@@ -669,6 +694,7 @@ def to_agent_engine(
     absolutize_imports: bool = True,
     project: Optional[str] = None,
     region: Optional[str] = None,
+    service_account: Optional[str] = None,
     display_name: Optional[str] = None,
     description: Optional[str] = None,
     requirements_file: Optional[str] = None,
@@ -718,6 +744,10 @@ def to_agent_engine(
       import statements.
     project (str): Optional. Google Cloud project id.
     region (str): Optional. Google Cloud region.
+    service_account (str): Optional. Google Cloud service account to be used 
+      by the agent. It will override GOOGLE_CLOUD_SERVICE_ACCOUNT in the .env 
+      file (if it exists). If not provided, the AI Platform Reasoning Engine 
+      Service Agent will be used.
     display_name (str): Optional. The display name of the Agent Engine.
     description (str): Optional. The description of the Agent Engine.
     requirements_file (str): Optional. The filepath to the `requirements.txt`
@@ -826,44 +856,45 @@ def to_agent_engine(
 
       click.echo(f'Reading environment variables from {env_file}')
       env_vars = dotenv_values(env_file)
-      if 'GOOGLE_CLOUD_PROJECT' in env_vars:
-        env_project = env_vars.pop('GOOGLE_CLOUD_PROJECT')
-        if env_project:
-          if project:
-            click.secho(
-                'Ignoring GOOGLE_CLOUD_PROJECT in .env as `--project` was'
-                ' explicitly passed and takes precedence',
-                fg='yellow',
-            )
-          else:
-            project = env_project
-            click.echo(f'{project=} set by GOOGLE_CLOUD_PROJECT in {env_file}')
-      if 'GOOGLE_CLOUD_LOCATION' in env_vars:
-        env_region = env_vars.pop('GOOGLE_CLOUD_LOCATION')
-        if env_region:
-          if region:
-            click.secho(
-                'Ignoring GOOGLE_CLOUD_LOCATION in .env as `--region` was'
-                ' explicitly passed and takes precedence',
-                fg='yellow',
-            )
-          else:
-            region = env_region
-            click.echo(f'{region=} set by GOOGLE_CLOUD_LOCATION in {env_file}')
-    if api_key:
-      if 'GOOGLE_API_KEY' in env_vars:
-        click.secho(
-            'Ignoring GOOGLE_API_KEY in .env as `--api_key` was'
-            ' explicitly passed and takes precedence',
-            fg='yellow',
-        )
-      else:
-        env_vars['GOOGLE_GENAI_USE_VERTEXAI'] = '1'
-        env_vars['GOOGLE_API_KEY'] = api_key
-    elif not project:
-      if 'GOOGLE_API_KEY' in env_vars:
-        api_key = env_vars['GOOGLE_API_KEY']
-        click.echo(f'api_key set by GOOGLE_API_KEY in {env_file}')
+      project = _resolve_param_from_env(
+        param_value=project,
+        env_var_name='GOOGLE_CLOUD_PROJECT',
+        param_name='project',
+        env_vars=env_vars,
+        env_file=env_file
+      )
+
+      region = _resolve_param_from_env(
+        param_value=region,
+        env_var_name='GOOGLE_CLOUD_LOCATION',
+        param_name='region',
+        env_vars=env_vars,
+        env_file=env_file
+      )
+
+      service_account = _resolve_param_from_env(
+        param_value=service_account,
+        env_var_name='GOOGLE_CLOUD_SERVICE_ACCOUNT',
+        param_name='service_account',
+        env_vars=env_vars,
+        env_file=env_file
+      )
+      
+      if api_key:
+        if 'GOOGLE_API_KEY' in env_vars:
+          click.secho(
+              'Ignoring GOOGLE_API_KEY in .env as `--api_key` was'
+              ' explicitly passed and takes precedence',
+              fg='yellow',
+          )
+        else:
+          env_vars['GOOGLE_GENAI_USE_VERTEXAI'] = '1'
+          env_vars['GOOGLE_API_KEY'] = api_key
+      elif not project:
+        if 'GOOGLE_API_KEY' in env_vars:
+          api_key = env_vars['GOOGLE_API_KEY']
+          click.echo(f'api_key set by GOOGLE_API_KEY in {env_file}')
+
     if env_vars:
       if 'env_vars' in agent_config:
         click.echo(
@@ -872,6 +903,9 @@ def to_agent_engine(
       agent_config['env_vars'] = env_vars
     # Set env_vars in agent_config to None if it is not set.
     agent_config['env_vars'] = agent_config.get('env_vars', env_vars)
+    # set service account if specified
+    if service_account:
+      agent_config['service_account'] = service_account
 
     import vertexai
 
