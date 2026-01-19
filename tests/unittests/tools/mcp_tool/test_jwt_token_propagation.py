@@ -264,7 +264,10 @@ class TestHeaderSecurityValidation:
     for name in invalid_names:
       with pytest.raises(ValueError) as exc_info:
         validate_header_name(name)
-      assert "invalid characters" in str(exc_info.value).lower() or "empty" in str(exc_info.value).lower()
+      assert (
+          "invalid characters" in str(exc_info.value).lower()
+          or "empty" in str(exc_info.value).lower()
+      )
 
   def test_header_value_sanitization_safe_values(self):
     """Test that safe header values are unchanged."""
@@ -495,7 +498,10 @@ class TestRFC7230Compliance:
     for name in invalid_names:
       with pytest.raises(ValueError) as exc_info:
         validate_header_name(name)
-      assert "invalid characters" in str(exc_info.value).lower() or "empty" in str(exc_info.value).lower()
+      assert (
+          "invalid characters" in str(exc_info.value).lower()
+          or "empty" in str(exc_info.value).lower()
+      )
 
   def test_header_value_sanitization_rfc_compliant(self):
     """Test that header value sanitization is RFC 7230 compliant."""

@@ -41,6 +41,7 @@ that are not part of the public API and follow RFC 7230 properly.
 """
 
 from __future__ import annotations
+
 import logging
 import re
 from typing import Any
@@ -262,7 +263,6 @@ def validate_header_value(
       raise ValueError(msg)
     else:
       logger.warning(msg)
-
 
 
 def create_session_state_header_provider(
