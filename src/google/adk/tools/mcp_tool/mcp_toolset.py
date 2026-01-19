@@ -63,6 +63,55 @@ logger = logging.getLogger("google_adk." + __name__)
 T = TypeVar("T")
 
 
+def create_session_state_header_provider(
+    state_key: str,
+    header_name: str = "Authorization",
+    header_format: str = "Bearer {value}",
+    default_value: Optional[str] = None,
+) -> Callable[[ReadonlyContext], Dict[str, str]]:
+  """Creates a header provider that extracts values from session state.
+
+  This utility function generates a header_provider callable that can be used
+  with McpToolset to automatically extract values from the session state and
+  format them as HTTP headers for MCP server connections.
+
+  Args:
+      state_key: The key to look up in session.state.
+      header_name: The HTTP header name to set (default: 'Authorization').
+      header_format: Format string for the header value. Use {value} as a
+        placeholder for the state value (default: 'Bearer {value}').
+      default_value: Default value if state_key is not found in session state.
+        If None, the header is omitted when the key is missing.
+
+  Returns:
+      A callable that takes a ReadonlyContext and returns a dictionary of
+      headers to be used for the MCP session.
+
+  Example::
+
+      toolset = McpToolset(
+          connection_params=StreamableHTTPConnectionParams(
+              url="http://api.example.com/mcp"
+          ),
+          header_provider=create_session_state_header_provider(
+              state_key="jwt_token",
+              header_name="Authorization",
+              header_format="Bearer {value}"
+          )
+      )
+  """
+
+  def provider(ctx: ReadonlyContext) -> Dict[str, str]:
+    value = ctx.state.get(state_key, default_value)
+    if value is None:
+      return {}
+    formatted_value = header_format.format(value=value)
+    return {header_name: formatted_value}
+
+  return provider
+>>>>>>> 61e108b5 (feat: implement secure token handling via request_state)
+
+
 class McpToolset(BaseToolset):
   """Connects to a MCP Server, and retrieves MCP Tools into ADK Tools.
 
@@ -439,6 +488,29 @@ class McpToolset(BaseToolset):
     else:
       raise ValueError("No connection params found in McpToolsetConfig.")
 
+    # Create header_provider from state_header_mapping if specified
+    header_provider = None
+    if mcp_toolset_config.state_header_mapping:
+      state_mapping = mcp_toolset_config.state_header_mapping
+      state_format = mcp_toolset_config.state_header_format or {}
+
+      def config_based_header_provider(
+          ctx: ReadonlyContext,
+      ) -> Dict[str, str]:
+        headers = {}
+        for state_key, header_name in state_mapping.items():
+          value = ctx.state.get(state_key)
+          if value is not None:
+            # Apply formatting if specified for this header
+            if header_name in state_format:
+              formatted_value = state_format[header_name].format(value=value)
+            else:
+              formatted_value = str(value)
+            headers[header_name] = formatted_value
+        return headers
+
+      header_provider = config_based_header_provider
+
     return cls(
         connection_params=connection_params,
         tool_filter=mcp_toolset_config.tool_filter,
@@ -446,6 +518,7 @@ class McpToolset(BaseToolset):
         auth_scheme=mcp_toolset_config.auth_scheme,
         auth_credential=mcp_toolset_config.auth_credential,
         use_mcp_resources=mcp_toolset_config.use_mcp_resources,
+        header_provider=header_provider,
     )
 
 
@@ -483,6 +556,42 @@ class McpToolsetConfig(BaseToolConfig):
   auth_credential: Optional[AuthCredential] = None
 
   use_mcp_resources: bool = False
+
+  state_header_mapping: Optional[Dict[str, str]] = None
+  """Maps session state keys to HTTP header names.
+
+  When specified, values from the session state will be extracted and passed
+  as HTTP headers to the MCP server. This is useful for propagating
+  authentication tokens or other context from the ADK session to the MCP server.
+
+  Example::
+
+      state_header_mapping:
+        jwt_token: Authorization
+        tenant_id: X-Tenant-ID
+
+  This will read `session.state["jwt_token"]` and set it as the
+  "Authorization" header, and read `session.state["tenant_id"]` and
+  set it as the "X-Tenant-ID" header.
+  """
+
+  state_header_format: Optional[Dict[str, str]] = None
+  """Optional formatting for header values extracted from session state.
+
+  Supports format strings with {value} as a placeholder for the state value.
+  Only applies to headers specified in state_header_mapping.
+
+  Example::
+
+      state_header_format:
+        Authorization: "Bearer {value}"
+        X-API-Key: "key:{value}"
+
+  If not specified for a particular header, the value from session state is
+  used as-is.
+  """
+
+>>>>>>> 61e108b5 (feat: implement secure token handling via request_state)
 
   @model_validator(mode="after")
   def _check_only_one_params_field(self):

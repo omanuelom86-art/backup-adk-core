@@ -154,7 +154,9 @@ class McpTool(BaseAuthenticatedTool):
           or a callable that takes the function's arguments and returns a
           boolean. If the callable returns True, the tool will require
           confirmation from the user.
-        header_provider: Optional function to provide dynamic headers.
+        header_provider: Optional function to provide dynamic headers. A callable
+          that takes a ReadonlyContext and returns a dictionary of headers to be
+          used for the MCP session.
         progress_callback: Optional callback to receive progress notifications
           from MCP server during long-running tool execution. Can be either:
 
@@ -165,27 +167,6 @@ class McpTool(BaseAuthenticatedTool):
             The factory receives (tool_name, callback_context, **kwargs) and
             returns a ProgressFnT or None. This allows callbacks to access
             and modify runtime context like session state.
-
-    Raises:
-        ValueError: If mcp_tool or mcp_session_manager is None.
-    """
-    super().__init__(
-        name=mcp_tool.name,
-        description=mcp_tool.description if mcp_tool.description else "",
-        auth_config=AuthConfig(
-            auth_scheme=auth_scheme, raw_auth_credential=auth_credential
-        )
-        if auth_scheme
-        else None,
-    )
-    self._mcp_tool = mcp_tool
-    self._mcp_session_manager = mcp_session_manager
-    self._require_confirmation = require_confirmation
-    self._header_provider = header_provider
-    self._progress_callback = progress_callback
-
-  @override
-  def _get_declaration(self) -> FunctionDeclaration:
     """Gets the function declaration for the tool.
 
     Returns:

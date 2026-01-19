@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+from collections import ChainMap
 from types import MappingProxyType
 from typing import Any
+from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
@@ -51,9 +53,14 @@ class ReadonlyContext:
     return self._invocation_context.agent.name
 
   @property
-  def state(self) -> MappingProxyType[str, Any]:
+  def state(self) -> Mapping[str, Any]:
     """The state of the current session. READONLY field."""
-    return MappingProxyType(self._invocation_context.session.state)
+    return MappingProxyType(
+        ChainMap(
+            self._invocation_context.request_state,
+            self._invocation_context.session.state,
+        )
+    )
 
   @property
   def session(self) -> Session:
