@@ -230,6 +230,111 @@ class TestMcpToolsetConfigStateHeaderMapping:
     assert config.state_header_format is None
 
 
+class TestHeaderSecurityValidation:
+  """Test suite for header security validation features."""
+
+  def test_header_name_validation_valid_names(self):
+    """Test that valid header names are accepted."""
+    from google.adk.tools.mcp_tool.mcp_toolset import _validate_header_name
+
+    # Valid header names should not raise exceptions
+    valid_names = [
+        "Authorization",
+        "X-API-Key",
+        "Content-Type",
+        "X-Custom-Header",
+    ]
+
+    for name in valid_names:
+      _validate_header_name(name)  # Should not raise
+
+  def test_header_name_validation_invalid_names(self):
+    """Test that invalid header names are rejected."""
+    from google.adk.tools.mcp_tool.mcp_toolset import _validate_header_name
+
+    # Invalid header names should raise ValueError
+    invalid_names = [
+        "",  # Empty string
+        "Authorization\n",  # Newline
+        "X-API:Key",  # Colon
+        "X-API Key",  # Space
+        "X-API\x01Key",  # Control character
+    ]
+
+    for name in invalid_names:
+      with pytest.raises(ValueError) as exc_info:
+        _validate_header_name(name)
+      assert "invalid characters" in str(exc_info.value).lower()
+
+  def test_header_value_sanitization_safe_values(self):
+    """Test that safe header values are unchanged."""
+    from google.adk.tools.mcp_tool.mcp_toolset import _sanitize_header_value
+
+    safe_values = [
+        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "api-key-123",
+        "tenant-456",
+        "Basic dXNlcjpwYXNz",  # Base64 auth
+    ]
+
+    for value in safe_values:
+      result = _sanitize_header_value(value)
+      assert result == value
+
+  def test_header_value_sanitization_dangerous_values(self):
+    """Test that dangerous characters are removed from header values."""
+    from google.adk.tools.mcp_tool.mcp_toolset import _sanitize_header_value
+
+    dangerous_values = [
+        ("Bearer token\ninjected", "Bearer tokeninjected"),
+        ("api-key\r\nmalicious", "api-keymalicious"),
+        ("value\n\r\nmore", "valuemore"),
+        ("token\r\ndata", "tokendata"),
+    ]
+
+    for input_val, expected in dangerous_values:
+      result = _sanitize_header_value(input_val)
+      assert result == expected
+
+  def test_header_value_sanitization_non_string_values(self):
+    """Test that non-string values are converted to string."""
+    from google.adk.tools.mcp_tool.mcp_toolset import _sanitize_header_value
+
+    result_int = _sanitize_header_value(123)
+    assert result_int == "123"
+
+    result_bool = _sanitize_header_value(True)
+    assert result_bool == "True"
+
+  def test_session_state_header_provider_with_invalid_header_name(self):
+    """Test that invalid header names raise ValueError during provider creation."""
+    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
+
+    with pytest.raises(ValueError) as exc_info:
+      create_session_state_header_provider(
+          state_key="token",
+          header_name="Authorization\n",  # Invalid header name
+      )
+
+    assert "invalid characters" in str(exc_info.value).lower()
+
+  def test_session_state_header_provider_sanitizes_values(self):
+    """Test that header provider sanitizes values from state."""
+    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
+
+    mock_context = Mock(spec=ReadonlyContext)
+    mock_context.state = {"token": "Bearer\ntoken\ninjected"}
+
+    provider = create_session_state_header_provider(
+        state_key="token", header_name="Authorization", header_format="{value}"
+    )
+
+    headers = provider(mock_context)
+
+    # The provider should sanitize the dangerous characters
+    assert headers == {"Authorization": "Bearertokeninjected"}
+
+
 class TestMcpToolsetFromConfigWithStateMapping:
   """Test suite for McpToolset.from_config with state header mapping."""
 
@@ -343,3 +448,205 @@ class TestMcpToolsetFromConfigWithStateMapping:
 
     assert "data" in str(exc_info.value)
     assert "dict" in str(exc_info.value)
+
+
+class TestRFC7230Compliance:
+  """Test suite for RFC 7230 compliant header handling."""
+
+  def test_header_name_validation_rfc_compliant(self):
+    """Test that header name validation follows RFC 7230."""
+    from google.adk.tools.mcp_tool._internal import _validate_header_name
+
+    # RFC 7230 compliant header names should be accepted
+    valid_names = [
+        "Authorization",
+        "X-API-Key",
+        "Content-Type",
+        "X-Custom-Header-123",
+        "Accept-Encoding",
+        "User-Agent",
+        "If-Modified-Since",
+    ]
+
+    for name in valid_names:
+      _validate_header_name(name)  # Should not raise
+
+    # RFC 7230 invalid header names should be rejected
+    invalid_names = [
+        "",  # Empty
+        "Authorization\n",  # Newline
+        "X-API:Key",  # Colon
+        "X API Key",  # Space
+        "X-API\x01Key",  # Control character
+        "X-API()Key",  # Parentheses
+        "X-API@Key",  # At symbol
+        "X-API,Key",  # Comma
+        "X-API;Key",  # Semicolon
+        'X-API"Key',  # Double quote
+        "X-API\\Key",  # Backslash
+        "X-API/Key",  # Forward slash
+        "X-API[Key]",  # Brackets
+        "X-API?Key",  # Question mark
+        "X-API=Key",  # Equals
+        "X-API{Key}",  # Braces
+        "X-API\tKey",  # Tab
+    ]
+
+    for name in invalid_names:
+      with pytest.raises(ValueError) as exc_info:
+        _validate_header_name(name)
+      assert "invalid characters" in str(exc_info.value).lower()
+
+  def test_header_value_sanitization_rfc_compliant(self):
+    """Test that header value sanitization is RFC 7230 compliant."""
+    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+
+    # Safe header values should remain unchanged
+    safe_values = [
+        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "application/json",
+        "text/html; charset=utf-8",
+        "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+        "Basic dXNlcjpwYXNz",  # Base64 auth
+        "token-123456789",
+        "api-key-secret",
+    ]
+
+    for value in safe_values:
+      result = _sanitize_header_value(value)
+      assert result == value
+
+    # Only truly dangerous characters should be removed
+    dangerous_cases = [
+        ("Bearer\x00token", "Bearertoken"),  # Null byte
+        ("token\x01inject", "tokeninject"),  # SOH
+        ("data\x02malicious", "datamalicious"),  # STX
+        ("value\x03attack", "valueattack"),  # ETX
+        ("header\x04break", "headerbreak"),  # EOT
+        ("content\x05with\x06control", "contentwithcontrol"),  # ENQ, ACK
+        ("test\x07bell\x08backspace", "testbellbackspace"),  # BEL, BS
+        ("text\x0Bvertical\x0Ctab", "textverticaltab"),  # VT, FF
+        ("shift\x0E\x0Fin", "shiftin"),  # SO, SI
+        ("dle\x10control", "dlecontrol"),  # DLE
+        ("data\x11\x12\x13\x14chars", "datachars"),  # DC1-DC4
+        ("nack\x15syn\x16etb\x17", "nacksynetb"),  # NAK, SYN, ETB
+        ("can\x18em\x19sub\x1Aesc", "canemsubesc"),  # CAN, EM, SUB, ESC
+        ("fs\x1ags\x1brs\x1cus", "fsgsrsus"),  # FS, GS, RS, US
+        ("space\x20test", "space test"),  # Space should be preserved
+        (
+            "normal!@#$%^&*()test",
+            "normal!@#$%^&*()test",
+        ),  # Special chars preserved
+    ]
+
+    for input_val, expected in dangerous_cases:
+      result = _sanitize_header_value(input_val)
+      assert result == expected
+
+  def test_header_value_preserves_rfc_folding(self):
+    """Test that legitimate CRLF sequences for header folding are preserved."""
+    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+
+    # Multi-line headers with proper folding should be preserved (RFC 7230 §3.2.4)
+    folding_cases = [
+        ("Authorization: Bearer token", "Authorization: Bearer token"),
+        ("X-Custom: value1\r\n\tvalue2", "X-Custom: value1\r\n\tvalue2"),
+        ("X-Header: line1\r\n line2", "X-Header: line1\r\n line2"),
+        (
+            "Content-Type: application/json\r\n\tcharset=utf-8",
+            "Content-Type: application/json\r\n\tcharset=utf-8",
+        ),
+    ]
+
+    for folding_case in folding_cases:
+      result = _sanitize_header_value(folding_case[0])
+      assert result == folding_case[1]
+
+  def test_header_value_validation_rfc_compliant(self):
+    """Test that header value validation is RFC 7230 compliant."""
+    from google.adk.tools.mcp_tool._internal import _validate_header_value
+
+    # Valid header values should pass validation
+    valid_values = [
+        "Bearer token123",
+        "application/json",
+        "text/html; charset=utf-8",
+        "Basic dXNlcjpwYXNz",
+        "multipart/form-data; boundary=something",
+        123,  # Numbers should be converted to string
+        True,  # Boolean should be converted to string
+        45.67,  # Float should be converted to string
+    ]
+
+    for value in valid_values:
+      try:
+        _validate_header_value(value)  # Should not raise
+      except ValueError:
+        pytest.fail(f"Valid value {value!r} should not raise ValueError")
+
+    # Invalid header values should raise ValueError
+    invalid_values = [
+        "token\x00with\x01null",  # Contains control characters
+        "data\x02with\x03control",  # Contains control characters
+        b"binary\x00data",  # Binary data with null bytes
+        {"complex": "object"},  # Complex object (when converted to string)
+        ["list", "data"],  # List (when converted to string)
+    ]
+
+    for value in invalid_values:
+      with pytest.raises(ValueError):
+        _validate_header_value(value)
+
+  def test_session_state_header_provider_rfc_compliant(self):
+    """Test that session state header provider handles edge cases correctly."""
+    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
+
+    mock_context = Mock(spec=ReadonlyContext)
+
+    # Test with dangerous characters that get sanitized
+    mock_context.state = {"token": "Bearer\x00token\x01with\x02control"}
+    provider = create_session_state_header_provider(
+        state_key="token", header_name="Authorization", header_format="{value}"
+    )
+
+    headers = provider(mock_context)
+    assert headers == {"Authorization": "Bearertokenwithcontrol"}
+
+    # Test with None and empty values
+    mock_context.state = {"token": None}
+    provider = create_session_state_header_provider(state_key="token")
+    headers = provider(mock_context)
+    assert headers == {}
+
+    mock_context.state = {"token": ""}
+    provider = create_session_state_header_provider(state_key="token")
+    headers = provider(mock_context)
+    assert headers == {}
+
+    # Test with default value
+    mock_context.state = {}
+    provider = create_session_state_header_provider(
+        state_key="token", default_value="default-token"
+    )
+    headers = provider(mock_context)
+    assert headers == {"Authorization": "Bearer default-token"}
+
+  def test_binary_data_handling(self):
+    """Test proper handling of binary data in header values."""
+    from google.adk.tools.mcp_tool._internal import _validate_header_value
+
+    # Binary data should be rejected by default
+    with pytest.raises(ValueError, match="Binary data not allowed"):
+      _validate_header_value(b"binary data")
+
+    # Binary data should be accepted with allow_binary=True if no dangerous bytes
+    safe_binary = b"safe binary data"
+    try:
+      _validate_header_value(safe_binary, allow_binary=True)
+    except ValueError:
+      pytest.fail("Safe binary data should be allowed with allow_binary=True")
+
+    # Binary data with dangerous bytes should be rejected even with allow_binary=True
+    dangerous_binary = b"dangerous\x00data\x01with\x02control"
+    with pytest.raises(ValueError, match="dangerous"):
+      _validate_header_value(dangerous_binary, allow_binary=True)

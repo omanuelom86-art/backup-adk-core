@@ -54,39 +54,14 @@ from .mcp_session_manager import retry_on_errors
 from .mcp_session_manager import SseConnectionParams
 from .mcp_session_manager import StdioConnectionParams
 from .mcp_session_manager import StreamableHTTPConnectionParams
+from ._internal import sanitize_header_value
+from ._internal import validate_header_name
+from ._internal import validate_header_value
 from .mcp_tool import MCPTool
 from .mcp_tool import ProgressCallbackFactory
 from .types import HeaderProvider
 
 logger = logging.getLogger("google_adk." + __name__)
-
-
-T = TypeVar("T")
-
-
-def _validate_header_value(
-    state_key: str, value: Any, strict: bool = False
-) -> None:
-  """Validates that a state value is suitable for use in a header.
-
-  Args:
-      state_key: The key being validated.
-      value: The value to validate.
-      strict: If True, raises ValueError for non-primitive types.
-
-  Raises:
-      ValueError: If strict=True and value is not a primitive type.
-  """
-  if not isinstance(value, (str, int, float, bool)):
-    msg = (
-        f'Value for state key "{state_key}" is of type'
-        f" {type(value).__name__}, which may not serialize correctly into a"
-        " header. Consider pre-serializing complex values or using"
-        " state_header_format."
-    )
-    if strict:
-      raise ValueError(msg)
-    logger.warning(msg)
 
 
 def create_session_state_header_provider(
@@ -109,6 +84,27 @@ def create_session_state_header_provider(
       ``RunAgentRequest.request_state``, which will override ``session.state``
       for the duration of the request without being persisted.
 
+  **Security Features:**
+
+  - RFC 7230 compliant HTTP header validation and sanitization
+  - Automatic protection against header injection attacks
+  - Support for secure token propagation via session state
+  - Configurable strict validation for header values
+
+  **Security Best Practices:**
+
+  1. **Token Security**: Use ``request_state`` for sensitive, short-lived tokens
+    (JWTs, API keys) instead of ``session.state`` to avoid persisting sensitive data.
+
+  2. **Header Validation**: Header names and values are automatically validated
+    according to RFC 7230 to prevent injection attacks.
+
+  3. **Complex Data**: For complex data structures, pre-serialize them or use
+    ``state_header_format`` to ensure proper string representation.
+
+  4. **Strict Mode**: Enable ``state_header_strict=True`` in configuration to
+    catch non-primitive type errors early.
+
   Args:
       state_key: The key to look up in session.state (or request_state).
       header_name: The HTTP header name to set (default: 'Authorization').
@@ -124,7 +120,8 @@ def create_session_state_header_provider(
       headers to be used for the MCP session.
 
   Raises:
-      ValueError: If strict=True and a non-primitive type is found in state.
+      ValueError: If strict=True and a non-primitive type is found in state,
+        or if header_name is invalid.
 
   Example::
 
@@ -148,15 +145,20 @@ def create_session_state_header_provider(
           )
       )
   """
+  # Validate header name upfront
+  validate_header_name(header_name)
 
   def provider(ctx: ReadonlyContext) -> Dict[str, str]:
     value = ctx.state.get(state_key, default_value)
     # Skip header if value is None or empty string
     if value is None or value == "":
       return {}
-    _validate_header_value(state_key, value, strict=strict)
+
+    validate_header_value(state_key, value, strict=strict)
     formatted_value = header_format.format(value=value)
-    return {header_name: formatted_value}
+    sanitized_value = sanitize_header_value(formatted_value)
+
+    return {header_name: sanitized_value}
 
   return provider
 
@@ -175,8 +177,20 @@ def create_combined_header_provider(
 
   def combined_provider(ctx: ReadonlyContext) -> Dict[str, str]:
     headers = {}
-    for provider in providers:
-      headers.update(provider(ctx))
+    num_providers = len(providers)
+    for i, provider in enumerate(providers):
+      try:
+        provider_headers = provider(ctx)
+        if provider_headers:
+          headers.update(provider_headers)
+      except Exception as e:
+        logger.error(f"Header provider {i+1}/{num_providers} failed: {e}")
+        raise
+
+    if headers:
+      logger.debug(
+          f"Combined header provider generated {len(headers)} total headers"
+      )
     return headers
 
   return combined_provider
