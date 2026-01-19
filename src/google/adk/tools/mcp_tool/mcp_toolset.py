@@ -568,6 +568,7 @@ class McpToolset(BaseToolset):
               header_name=header_name,
               header_format=state_format.get(header_name, "{value}"),
               default_value=None,
+              strict=mcp_toolset_config.state_header_strict,
           )
           for state_key, header_name in state_mapping.items()
       ]
@@ -652,6 +653,21 @@ class McpToolsetConfig(BaseToolConfig):
 
   If not specified for a particular header, the value from session state is
   used as-is.
+  """
+
+  state_header_strict: bool = False
+  """Enable strict type validation for state header values.
+
+  When True, raises ValueError if state values are non-primitive types
+  (not str, int, float, or bool). This helps catch configuration errors
+  early by preventing accidental serialization of complex objects into headers.
+
+  When False (default), non-primitive types trigger a warning but are still
+  formatted into headers.
+
+  Example::
+
+      state_header_strict: true  # Raises error on non-primitive types
   """
 
   @model_validator(mode="after")

@@ -318,3 +318,27 @@ class TestMcpToolsetFromConfigWithStateMapping:
 
     # No header provider should be created
     assert toolset._header_provider is None
+
+  def test_from_config_with_strict_mode(self):
+    """Test that from_config respects state_header_strict setting."""
+    from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
+    from google.adk.tools.tool_configs import ToolArgsConfig
+
+    config = ToolArgsConfig(
+        stdio_server_params={"command": "test_command", "args": []},
+        state_header_mapping={"data": "X-Data"},
+        state_header_strict=True,  # Enable strict mode
+    )
+
+    toolset = McpToolset.from_config(config, "/fake/path")
+
+    # Test with non-primitive type - should raise ValueError
+    mock_context = Mock(spec=ReadonlyContext)
+    mock_context.state = {"data": {"nested": "object"}}
+
+    with pytest.raises(ValueError) as exc_info:
+      toolset._header_provider(mock_context)
+
+    assert "data" in str(exc_info.value)
+    assert "dict" in str(exc_info.value)
+
