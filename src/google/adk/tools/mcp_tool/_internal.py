@@ -43,6 +43,7 @@ that are not part of the public API and follow RFC 7230 properly.
 import logging
 import re
 from typing import Any
+from __future__ import annotations
 
 logger = logging.getLogger("google_adk." + __name__)
 

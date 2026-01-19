@@ -14,6 +14,7 @@
 
 from typing import Callable
 from typing import Dict
+from __future__ import annotations
 
 from ...agents.readonly_context import ReadonlyContext
 
