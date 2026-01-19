@@ -80,9 +80,9 @@ def _validate_header_value(
   if not isinstance(value, (str, int, float, bool)):
     msg = (
         f'Value for state key "{state_key}" is of type'
-        f' {type(value).__name__}, which may not serialize correctly into a'
-        ' header. Consider pre-serializing complex values or using'
-        ' state_header_format.'
+        f" {type(value).__name__}, which may not serialize correctly into a"
+        " header. Consider pre-serializing complex values or using"
+        " state_header_format."
     )
     if strict:
       raise ValueError(msg)

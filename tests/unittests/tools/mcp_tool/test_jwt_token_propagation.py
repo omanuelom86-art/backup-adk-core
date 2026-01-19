@@ -143,7 +143,7 @@ class TestCreateSessionStateHeaderProvider:
   def test_strict_mode_with_primitive_types(self):
     """Test that strict mode works properly with primitive types."""
     mock_context = Mock(spec=ReadonlyContext)
-    
+
     # Test with string
     mock_context.state = {"token": "my-token"}
     provider = create_session_state_header_provider(
@@ -151,11 +151,14 @@ class TestCreateSessionStateHeaderProvider:
     )
     headers = provider(mock_context)
     assert headers == {"Authorization": "Bearer my-token"}
-    
+
     # Test with int
     mock_context.state = {"count": 42}
     provider = create_session_state_header_provider(
-        state_key="count", header_name="X-Count", header_format="{value}", strict=True
+        state_key="count",
+        header_name="X-Count",
+        header_format="{value}",
+        strict=True,
     )
     headers = provider(mock_context)
     assert headers == {"X-Count": "42"}
@@ -171,11 +174,10 @@ class TestCreateSessionStateHeaderProvider:
 
     with pytest.raises(ValueError) as exc_info:
       provider(mock_context)
-    
+
     assert "complex_data" in str(exc_info.value)
     assert "dict" in str(exc_info.value)
     assert "may not serialize correctly" in str(exc_info.value)
-
 
 
 class TestMcpToolsetConfigStateHeaderMapping:
@@ -341,4 +343,3 @@ class TestMcpToolsetFromConfigWithStateMapping:
 
     assert "data" in str(exc_info.value)
     assert "dict" in str(exc_info.value)
-
