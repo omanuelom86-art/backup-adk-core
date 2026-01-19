@@ -105,6 +105,14 @@ def create_session_state_header_provider(
     value = ctx.state.get(state_key, default_value)
     if value is None:
       return {}
+    if not isinstance(value, (str, int, float, bool)):
+      logger.warning(
+          'Value for state key "%s" is of type %s, which may not serialize'
+          ' correctly into a header. Consider pre-serializing complex values or'
+          ' using a different header_format.',
+          state_key,
+          type(value).__name__,
+      )
     formatted_value = header_format.format(value=value)
     return {header_name: formatted_value}
 
@@ -501,6 +509,14 @@ class McpToolset(BaseToolset):
         for state_key, header_name in state_mapping.items():
           value = ctx.state.get(state_key)
           if value is not None:
+            if not isinstance(value, (str, int, float, bool)):
+              logger.warning(
+                  'Value for state key "%s" is of type %s, which may not'
+                  ' serialize correctly into a header. Consider pre-serializing'
+                  ' complex values or using a different header_format.',
+                  state_key,
+                  type(value).__name__,
+              )
             # Apply formatting if specified for this header
             if header_name in state_format:
               formatted_value = state_format[header_name].format(value=value)
