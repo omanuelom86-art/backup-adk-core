@@ -129,6 +129,54 @@ class TestCreateSessionStateHeaderProvider:
 
     assert headers == {}
 
+  def test_empty_string_value_returns_empty(self):
+    """Test that empty string value in state returns empty dict."""
+    mock_context = Mock(spec=ReadonlyContext)
+    mock_context.state = {"jwt_token": ""}
+
+    provider = create_session_state_header_provider(state_key="jwt_token")
+
+    headers = provider(mock_context)
+
+    assert headers == {}
+
+  def test_strict_mode_with_primitive_types(self):
+    """Test that strict mode works properly with primitive types."""
+    mock_context = Mock(spec=ReadonlyContext)
+    
+    # Test with string
+    mock_context.state = {"token": "my-token"}
+    provider = create_session_state_header_provider(
+        state_key="token", strict=True
+    )
+    headers = provider(mock_context)
+    assert headers == {"Authorization": "Bearer my-token"}
+    
+    # Test with int
+    mock_context.state = {"count": 42}
+    provider = create_session_state_header_provider(
+        state_key="count", header_name="X-Count", header_format="{value}", strict=True
+    )
+    headers = provider(mock_context)
+    assert headers == {"X-Count": "42"}
+
+  def test_strict_mode_raises_on_non_primitive_types(self):
+    """Test that strict mode raises ValueError for non-primitive types."""
+    mock_context = Mock(spec=ReadonlyContext)
+    mock_context.state = {"complex_data": {"nested": "dict"}}
+
+    provider = create_session_state_header_provider(
+        state_key="complex_data", strict=True
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+      provider(mock_context)
+    
+    assert "complex_data" in str(exc_info.value)
+    assert "dict" in str(exc_info.value)
+    assert "may not serialize correctly" in str(exc_info.value)
+
+
 
 class TestMcpToolsetConfigStateHeaderMapping:
   """Test suite for state_header_mapping configuration."""
