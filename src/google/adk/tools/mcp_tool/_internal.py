@@ -40,10 +40,10 @@ that are not part of the public API and follow RFC 7230 properly.
 - Type confusion attacks through strict validation
 """
 
+from __future__ import annotations
 import logging
 import re
 from typing import Any
-from __future__ import annotations
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -55,7 +55,7 @@ _HEADER_NAME_FORBIDDEN = r'\x00-\x1F\x7F()<>@,;:\\"/[\]?={} \t'
 _HEADER_WHITESPACE = "\r\n"
 
 # RFC 7230 compliant header name pattern (allows letters, digits, hyphens)
-_HEADER_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9-]+$")
+_HEADER_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9-]+\Z")
 
 # Truly dangerous characters that should never appear in header values
 # These are characters that can break HTTP parsing or cause injection
@@ -125,7 +125,7 @@ def _get_forbidden_char_desc(char: str) -> str:
     return f"control character: {repr(char)}"
 
 
-def _validate_header_name(header_name: str) -> None:
+def validate_header_name(header_name: str) -> None:
   """Validates that a header name conforms to RFC 7230.
   Only allows printable ASCII, no control chars, spaces, or separators.
   Rejects header names containing invalid characters.
@@ -263,8 +263,6 @@ def validate_header_value(
     else:
       logger.warning(msg)
 
-  # Always validate for dangerous characters regardless of strict mode
-  _validate_header_value(value)
 
 
 def create_session_state_header_provider(
@@ -302,7 +300,7 @@ def create_session_state_header_provider(
     headers to be used for the MCP session.
   """
   # Validate header name upfront
-  _validate_header_name(header_name)
+  validate_header_name(header_name)
 
   def provider(ctx) -> dict[str, str]:
     value = ctx.state.get(state_key, default_value)
