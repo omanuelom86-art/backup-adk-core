@@ -294,7 +294,6 @@ class GeminiLlmConnection(BaseLlmConnection):
             if text:
               yield self.__build_full_text_response(text, last_grounding_metadata)
               text = ''
-              last_grounding_metadata = None
             yield LlmResponse(
                 turn_complete=True,
                 interrupted=message.server_content.interrupted,
@@ -310,23 +309,25 @@ class GeminiLlmConnection(BaseLlmConnection):
             if text:
               yield self.__build_full_text_response(text, last_grounding_metadata)
               text = ''
-              last_grounding_metadata = None
             else:
               yield LlmResponse(
                   interrupted=message.server_content.interrupted,
                   grounding_metadata=last_grounding_metadata,
               )
-              last_grounding_metadata = None  # Reset after yielding
+            last_grounding_metadata = None  # Reset after yielding
         if message.tool_call:
           if text:
             yield self.__build_full_text_response(text, last_grounding_metadata)
             text = ''
-            last_grounding_metadata = None
           parts = [
               types.Part(function_call=function_call)
               for function_call in message.tool_call.function_calls
           ]
-          yield LlmResponse(content=types.Content(role='model', parts=parts))
+          yield LlmResponse(
+              content=types.Content(role='model', parts=parts),
+              grounding_metadata=last_grounding_metadata,
+          )
+          last_grounding_metadata = None  # Reset after yielding
         if message.session_resumption_update:
           logger.debug('Received session resumption message: %s', message)
           yield (
