@@ -1490,7 +1490,7 @@ class Runner:
         live_request_queue=live_request_queue,
         run_config=run_config,
         resumability_config=self.resumability_config,
-        request_state=request_state or {},
+        request_state=request_state if request_state is not None else {},
     )
 
   def _new_invocation_context_for_live(
