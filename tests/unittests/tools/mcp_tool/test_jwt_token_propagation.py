@@ -271,7 +271,7 @@ class TestHeaderSecurityValidation:
 
   def test_header_value_sanitization_safe_values(self):
     """Test that safe header values are unchanged."""
-    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+    from google.adk.tools.mcp_tool._internal import sanitize_header_value
 
     safe_values = [
         "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
@@ -281,12 +281,12 @@ class TestHeaderSecurityValidation:
     ]
 
     for value in safe_values:
-      result = _sanitize_header_value(value)
+      result = sanitize_header_value(value)
       assert result == value
 
   def test_header_value_sanitization_dangerous_values(self):
     """Test that dangerous characters are removed from header values."""
-    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+    from google.adk.tools.mcp_tool._internal import sanitize_header_value
 
     dangerous_values = [
         ("Bearer token\x00injected", "Bearer tokeninjected"),
@@ -296,17 +296,17 @@ class TestHeaderSecurityValidation:
     ]
 
     for input_val, expected in dangerous_values:
-      result = _sanitize_header_value(input_val)
+      result = sanitize_header_value(input_val)
       assert result == expected
 
   def test_header_value_sanitization_non_string_values(self):
     """Test that non-string values are converted to string."""
-    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+    from google.adk.tools.mcp_tool._internal import sanitize_header_value
 
-    result_int = _sanitize_header_value(123)
+    result_int = sanitize_header_value(123)
     assert result_int == "123"
 
-    result_bool = _sanitize_header_value(True)
+    result_bool = sanitize_header_value(True)
     assert result_bool == "True"
 
   def test_session_state_header_provider_with_invalid_header_name(self):
@@ -505,7 +505,7 @@ class TestRFC7230Compliance:
 
   def test_header_value_sanitization_rfc_compliant(self):
     """Test that header value sanitization is RFC 7230 compliant."""
-    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+    from google.adk.tools.mcp_tool._internal import sanitize_header_value
 
     # Safe header values should remain unchanged
     safe_values = [
@@ -519,7 +519,7 @@ class TestRFC7230Compliance:
     ]
 
     for value in safe_values:
-      result = _sanitize_header_value(value)
+      result = sanitize_header_value(value)
       assert result == value
 
     # Only truly dangerous characters should be removed
@@ -546,12 +546,12 @@ class TestRFC7230Compliance:
     ]
 
     for input_val, expected in dangerous_cases:
-      result = _sanitize_header_value(input_val)
+      result = sanitize_header_value(input_val)
       assert result == expected
 
   def test_header_value_preserves_rfc_folding(self):
     """Test that legitimate CRLF sequences for header folding are preserved."""
-    from google.adk.tools.mcp_tool._internal import _sanitize_header_value
+    from google.adk.tools.mcp_tool._internal import sanitize_header_value
 
     # Multi-line headers with proper folding should be preserved (RFC 7230 §3.2.4)
     folding_cases = [
@@ -565,7 +565,7 @@ class TestRFC7230Compliance:
     ]
 
     for folding_case in folding_cases:
-      result = _sanitize_header_value(folding_case[0])
+      result = sanitize_header_value(folding_case[0])
       assert result == folding_case[1]
 
   def test_header_value_validation_rfc_compliant(self):

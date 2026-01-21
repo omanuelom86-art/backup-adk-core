@@ -142,38 +142,6 @@ def validate_header_name(header_name: str) -> None:
     )
 
 
-def _sanitize_header_value(value: str) -> str:
-  """Sanitizes a header value to prevent injection attacks.
-
-  This function removes ONLY truly dangerous characters that could cause
-  header injection attacks, while remaining RFC 7230 compliant.
-
-  Args:
-      value: The header value to sanitize.
-
-  Returns:
-      The sanitized header value with dangerous characters removed.
-  """
-  if not isinstance(value, str):
-    value = str(value)
-
-  # Remove only characters that are truly dangerous for HTTP headers
-  # These are control characters that can break parsing or enable injection
-  # We DON'T remove all \r\n sequences as that would break legitimate multi-line headers
-  # and violate RFC 7230 §3.2.4 which allows header folding
-  sanitized_chars = []
-  for char in value:
-    if char not in _DANGEROUS_CHARS:
-      sanitized_chars.append(char)
-    else:
-      logger.warning(
-          f"Removed dangerous character {repr(char)} from header value "
-          "for security reasons"
-      )
-
-  return "".join(sanitized_chars)
-
-
 def _validate_header_value(value: Any, allow_binary: bool = False) -> None:
   """Validates header values with RFC 7230 compliance and proper binary handling.
 
@@ -236,7 +204,21 @@ def sanitize_header_value(value: Any) -> str:
   if not isinstance(value, str):
     value = str(value)
 
-  return _sanitize_header_value(value)
+  # Remove only characters that are truly dangerous for HTTP headers
+  # These are control characters that can break parsing or enable injection
+  # We DON'T remove all \r\n sequences as that would break legitimate multi-line headers
+  # and violate RFC 7230 §3.2.4 which allows header folding
+  sanitized_chars = []
+  for char in value:
+    if char not in _DANGEROUS_CHARS:
+      sanitized_chars.append(char)
+    else:
+      logger.warning(
+          f"Removed dangerous character {repr(char)} from header value "
+          "for security reasons"
+      )
+
+  return "".join(sanitized_chars)
 
 
 def validate_header_value(
@@ -263,55 +245,3 @@ def validate_header_value(
       raise ValueError(msg)
     else:
       logger.warning(msg)
-
-
-def create_session_state_header_provider(
-    state_key: str,
-    header_name: str = "Authorization",
-    header_format: str = "Bearer {value}",
-    default_value: str = None,
-    strict: bool = False,
-):
-  """Creates a header provider that extracts values from session state.
-
-  This utility function generates a header_provider callable that can be used
-  with McpToolset to automatically extract values from session state and
-  format them as HTTP headers for MCP server connections.
-
-  .. warning::
-      **Security Best Practice**: For sensitive, short-lived tokens like JWTs,
-    use ``request_state`` instead of ``session.state`` to avoid persisting
-    sensitive data to the database. Pass tokens via
-    ``RunAgentRequest.request_state``, which will override ``session.state``
-    for the duration of the request without being persisted.
-
-  Args:
-      state_key: The key to look up in session.state (or request_state).
-    header_name: The HTTP header name to set (default: 'Authorization').
-    header_format: Format string for the header value. Use {value} as a
-        placeholder for the state value (default: 'Bearer {value}').
-    default_value: Default value if state_key is not found in session state.
-      If None, the header is omitted when the key is missing.
-      strict: If True, raises ValueError when non-primitive types are
-      encountered. If False (default), logs a warning instead.
-
-  Returns:
-    A callable that takes a ReadonlyContext and returns a dictionary of
-    headers to be used for the MCP session.
-  """
-  # Validate header name upfront
-  validate_header_name(header_name)
-
-  def provider(ctx) -> dict[str, str]:
-    value = ctx.state.get(state_key, default_value)
-    # Skip header if value is None or empty string
-    if value is None or value == "":
-      return {}
-
-    validate_header_value(state_key, value, strict=strict)
-    formatted_value = header_format.format(value=value)
-    sanitized_value = sanitize_header_value(formatted_value)
-
-    return {header_name: sanitized_value}
-
-  return provider
