@@ -1271,7 +1271,15 @@ def test_agent_run_sse_splits_artifact_delta(
       request_state: Optional[dict[str, Any]] = None,
       run_config: Optional[RunConfig] = None,
   ):
-    del user_id, session_id, invocation_id, new_message, state_delta, request_state, run_config
+    del (
+        user_id,
+        session_id,
+        invocation_id,
+        new_message,
+        state_delta,
+        request_state,
+        run_config,
+    )
     yield Event(
         author="dummy agent",
         invocation_id="invocation_id",
