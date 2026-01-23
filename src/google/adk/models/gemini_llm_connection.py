@@ -143,6 +143,7 @@ class GeminiLlmConnection(BaseLlmConnection):
       self,
       text: str,
       grounding_metadata: types.GroundingMetadata | None = None,
+      interrupted: bool = False,
   ):
     """Builds a full text response.
 
@@ -152,6 +153,7 @@ class GeminiLlmConnection(BaseLlmConnection):
     Args:
       text: The text to be included in the response.
       grounding_metadata: Optional grounding metadata to include.
+      interrupted: Whether this response was interrupted.
 
     Returns:
       An LlmResponse containing the full text.
@@ -162,6 +164,7 @@ class GeminiLlmConnection(BaseLlmConnection):
             parts=[types.Part.from_text(text=text)],
         ),
         grounding_metadata=grounding_metadata,
+        interrupted=interrupted,
     )
 
   async def receive(self) -> AsyncGenerator[LlmResponse, None]:
@@ -295,7 +298,9 @@ class GeminiLlmConnection(BaseLlmConnection):
           if message.server_content.turn_complete:
             if text:
               yield self.__build_full_text_response(
-                  text, last_grounding_metadata
+                  text,
+                  last_grounding_metadata,
+                  interrupted=message.server_content.interrupted,
               )
               text = ''
             yield LlmResponse(
@@ -312,7 +317,7 @@ class GeminiLlmConnection(BaseLlmConnection):
           if message.server_content.interrupted:
             if text:
               yield self.__build_full_text_response(
-                  text, last_grounding_metadata
+                  text, last_grounding_metadata, interrupted=True
               )
               text = ''
             else:
@@ -320,7 +325,6 @@ class GeminiLlmConnection(BaseLlmConnection):
                   interrupted=message.server_content.interrupted,
                   grounding_metadata=last_grounding_metadata,
               )
-            last_grounding_metadata = None  # Reset after yielding
         if message.tool_call:
           if text:
             yield self.__build_full_text_response(text, last_grounding_metadata)
@@ -333,6 +337,10 @@ class GeminiLlmConnection(BaseLlmConnection):
               content=types.Content(role='model', parts=parts),
               grounding_metadata=last_grounding_metadata,
           )
+          # Note: last_grounding_metadata is NOT reset here because tool_call
+          # is part of an ongoing turn. The metadata persists until turn_complete
+          # or interrupted with break, ensuring subsequent messages in the same
+          # turn can access the grounding information.
         if message.session_resumption_update:
           logger.debug('Received session resumption message: %s', message)
           yield (
