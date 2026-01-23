@@ -333,7 +333,6 @@ class GeminiLlmConnection(BaseLlmConnection):
               content=types.Content(role='model', parts=parts),
               grounding_metadata=last_grounding_metadata,
           )
-          last_grounding_metadata = None  # Reset after yielding
         if message.session_resumption_update:
           logger.debug('Received session resumption message: %s', message)
           yield (
