@@ -197,9 +197,9 @@ class GeminiLlmConnection(BaseLlmConnection):
                 and not grounding_metadata.grounding_chunks
             ):
               logger.warning(
-                  'Incomplete grounding_metadata received: retrieval_queries=%s '
-                  'but grounding_chunks is empty. This may indicate a transient '
-                  'issue with the Vertex AI Search backend.',
+                  'Incomplete grounding_metadata received: retrieval_queries=%s'
+                  ' but grounding_chunks is empty. This may indicate a'
+                  ' transient issue with the Vertex AI Search backend.',
                   grounding_metadata.retrieval_queries,
               )
           if content and content.parts:
@@ -213,7 +213,9 @@ class GeminiLlmConnection(BaseLlmConnection):
               llm_response.partial = True
             # don't yield the merged text event when receiving audio data
             elif text and not content.parts[0].inline_data:
-              yield self.__build_full_text_response(text, last_grounding_metadata)
+              yield self.__build_full_text_response(
+                  text, last_grounding_metadata
+              )
               text = ''
               last_grounding_metadata = None
             yield llm_response
@@ -292,7 +294,9 @@ class GeminiLlmConnection(BaseLlmConnection):
               self._output_transcription_text = ''
           if message.server_content.turn_complete:
             if text:
-              yield self.__build_full_text_response(text, last_grounding_metadata)
+              yield self.__build_full_text_response(
+                  text, last_grounding_metadata
+              )
               text = ''
             yield LlmResponse(
                 turn_complete=True,
@@ -307,7 +311,9 @@ class GeminiLlmConnection(BaseLlmConnection):
           # safety threshold is triggered
           if message.server_content.interrupted:
             if text:
-              yield self.__build_full_text_response(text, last_grounding_metadata)
+              yield self.__build_full_text_response(
+                  text, last_grounding_metadata
+              )
               text = ''
             else:
               yield LlmResponse(
