@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
 from google.adk.artifacts.base_artifact_service import ArtifactVersion
@@ -1376,6 +1377,92 @@ def test_builder_save_rejects_traversal(builder_test_client, tmp_path):
   assert response.json() is False
   assert not (tmp_path / "escape.yaml").exists()
   assert not (tmp_path / "app" / "tmp" / "escape.yaml").exists()
+
+
+def test_native_audio_model_forces_audio_modality():
+  """Test that native-audio models force AUDIO modality."""
+  from google.adk.cli.adk_web_server import AdkWebServer
+
+  native_audio_agent = LlmAgent(
+      name="native_audio_agent",
+      model="gemini-live-2.5-flash-native-audio",
+  )
+
+  adk_web_server = AdkWebServer(
+      agent_loader=MagicMock(),
+      session_service=MagicMock(),
+      memory_service=MagicMock(),
+      artifact_service=MagicMock(),
+      credential_service=MagicMock(),
+      eval_sets_manager=MagicMock(),
+      eval_set_results_manager=MagicMock(),
+      agents_dir=".",
+  )
+
+  # Test: requesting TEXT should be forced to AUDIO
+  modalities = adk_web_server._get_effective_modalities(
+      native_audio_agent, ["TEXT"]
+  )
+  assert modalities == ["AUDIO"]
+
+  # Test: requesting AUDIO should stay AUDIO
+  modalities = adk_web_server._get_effective_modalities(
+      native_audio_agent, ["AUDIO"]
+  )
+  assert modalities == ["AUDIO"]
+
+
+def test_non_native_audio_model_keeps_requested_modality():
+  """Test that non-native-audio models keep the requested modality."""
+  from google.adk.cli.adk_web_server import AdkWebServer
+
+  regular_agent = LlmAgent(
+      name="regular_agent",
+      model="gemini-2.5-flash",
+  )
+
+  adk_web_server = AdkWebServer(
+      agent_loader=MagicMock(),
+      session_service=MagicMock(),
+      memory_service=MagicMock(),
+      artifact_service=MagicMock(),
+      credential_service=MagicMock(),
+      eval_sets_manager=MagicMock(),
+      eval_set_results_manager=MagicMock(),
+      agents_dir=".",
+  )
+
+  # Test: requesting TEXT should stay TEXT
+  modalities = adk_web_server._get_effective_modalities(regular_agent, ["TEXT"])
+  assert modalities == ["TEXT"]
+
+  # Test: requesting AUDIO should stay AUDIO
+  modalities = adk_web_server._get_effective_modalities(
+      regular_agent, ["AUDIO"]
+  )
+  assert modalities == ["AUDIO"]
+
+
+def test_agent_without_model_attribute():
+  """Test that agents without model attribute keep requested modality."""
+  from google.adk.cli.adk_web_server import AdkWebServer
+
+  base_agent = DummyAgent(name="base_agent")
+
+  adk_web_server = AdkWebServer(
+      agent_loader=MagicMock(),
+      session_service=MagicMock(),
+      memory_service=MagicMock(),
+      artifact_service=MagicMock(),
+      credential_service=MagicMock(),
+      eval_sets_manager=MagicMock(),
+      eval_set_results_manager=MagicMock(),
+      agents_dir=".",
+  )
+
+  # Test: BaseAgent without model attr should keep requested modality
+  modalities = adk_web_server._get_effective_modalities(base_agent, ["TEXT"])
+  assert modalities == ["TEXT"]
 
 
 if __name__ == "__main__":

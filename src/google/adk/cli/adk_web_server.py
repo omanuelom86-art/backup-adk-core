@@ -550,6 +550,28 @@ class AdkWebServer:
       return agent_or_app.root_agent
     return agent_or_app
 
+  def _get_effective_modalities(
+      self, root_agent: BaseAgent, requested_modalities: List[str]
+  ) -> List[str]:
+    """Determines effective modalities, forcing AUDIO for native-audio models.
+
+    Native-audio models only support AUDIO modality. This method detects
+    native-audio models by checking if the model name contains "native-audio"
+    and forces AUDIO modality for those models.
+
+    Args:
+      root_agent: The root agent of the application.
+      requested_modalities: The modalities requested by the client.
+
+    Returns:
+      The effective modalities to use.
+    """
+    model = getattr(root_agent, "model", None)
+    model_name = model if isinstance(model, str) else ""
+    if "native-audio" in model_name:
+      return ["AUDIO"]
+    return requested_modalities
+
   def _create_runner(self, agentic_app: App) -> Runner:
     """Create a runner with common services."""
     return Runner(
@@ -1557,7 +1579,10 @@ class AdkWebServer:
 
       async def forward_events():
         runner = await self.get_runner_async(app_name)
-        run_config = RunConfig(response_modalities=modalities)
+        effective_modalities = self._get_effective_modalities(
+            runner.app.root_agent, modalities
+        )
+        run_config = RunConfig(response_modalities=effective_modalities)
         async with Aclosing(
             runner.run_live(
                 session=session,
