@@ -26,6 +26,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 from typing import Union
 
+import google.auth.credentials
 from google.genai import types
 from google.genai.errors import ClientError
 from typing_extensions import override
@@ -90,6 +91,12 @@ class Gemini(BaseLlm):
   """
 
   model: str = 'gemini-2.5-flash'
+
+  vertexai: Optional[bool] = None
+  api_key: Optional[str] = None
+  credentials: Optional[google.auth.credentials.Credentials] = None
+  project: Optional[str] = None
+  location: Optional[str] = None
 
   speech_config: Optional[types.SpeechConfig] = None
 
@@ -302,10 +309,15 @@ class Gemini(BaseLlm):
     from google.genai import Client
 
     return Client(
+        vertexai=self.vertexai,
+        api_key=self.api_key,
+        credentials=self.credentials,
+        project=self.project,
+        location=self.location,
         http_options=types.HttpOptions(
             headers=self._tracking_headers(),
             retry_options=self.retry_options,
-        )
+        ),
     )
 
   @cached_property
@@ -333,9 +345,14 @@ class Gemini(BaseLlm):
     from google.genai import Client
 
     return Client(
+        vertexai=self.vertexai,
+        api_key=self.api_key,
+        credentials=self.credentials,
+        project=self.project,
+        location=self.location,
         http_options=types.HttpOptions(
             headers=self._tracking_headers(), api_version=self._live_api_version
-        )
+        ),
     )
 
   @contextlib.asynccontextmanager
