@@ -326,6 +326,7 @@ class DatabaseSessionService(BaseSessionService):
       user_id: str,
       state: Optional[dict[str, Any]] = None,
       session_id: Optional[str] = None,
+      title: Optional[str] = None,
   ) -> Session:
     # 1. Populate states.
     # 2. Build storage session object
@@ -378,14 +379,17 @@ class DatabaseSessionService(BaseSessionService):
       if is_sqlite or is_postgresql:
         now = now.replace(tzinfo=None)
 
-      storage_session = schema.StorageSession(
-          app_name=app_name,
-          user_id=user_id,
-          id=session_id,
-          state=session_state,
-          create_time=now,
-          update_time=now,
-      )
+      storage_session_kwargs = {
+          "app_name": app_name,
+          "user_id": user_id,
+          "id": session_id,
+          "state": session_state,
+          "create_time": now,
+          "update_time": now,
+      }
+      if hasattr(schema.StorageSession, "title"):
+        storage_session_kwargs["title"] = title
+      storage_session = schema.StorageSession(**storage_session_kwargs)
       sql_session.add(storage_session)
       await sql_session.commit()
 
@@ -525,6 +529,30 @@ class DatabaseSessionService(BaseSessionService):
       )
       await sql_session.execute(stmt)
       await sql_session.commit()
+
+  @override
+  async def update_session_title(
+      self,
+      *,
+      app_name: str,
+      user_id: str,
+      session_id: str,
+      title: Optional[str],
+  ) -> None:
+    await self._prepare_tables()
+    schema = self._get_schema_classes()
+    async with self.database_session_factory() as sql_session:
+      storage_session = await sql_session.get(
+          schema.StorageSession, (app_name, user_id, session_id)
+      )
+      if storage_session is None:
+        raise ValueError(
+            f"Session not found: app_name={app_name}, user_id={user_id},"
+            f" session_id={session_id}"
+        )
+      if hasattr(storage_session, "title"):
+        storage_session.title = title
+        await sql_session.commit()
 
   @override
   async def append_event(self, session: Session, event: Event) -> Event:

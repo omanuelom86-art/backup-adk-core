@@ -97,13 +97,14 @@ def migrate(source_db_url: str, dest_db_path: str):
     sessions = source_session.query(v0_schema.StorageSession).all()
     for item in sessions:
       dest_cursor.execute(
-          "INSERT INTO sessions (app_name, user_id, id, state, create_time,"
-          " update_time) VALUES (?, ?, ?, ?, ?, ?)",
+          "INSERT INTO sessions (app_name, user_id, id, state, title,"
+          " create_time, update_time) VALUES (?, ?, ?, ?, ?, ?, ?)",
           (
               item.app_name,
               item.user_id,
               item.id,
               json.dumps(item.state),
+              item.title,
               item.create_time.replace(tzinfo=timezone.utc).timestamp(),
               item.update_time.replace(tzinfo=timezone.utc).timestamp(),
           ),

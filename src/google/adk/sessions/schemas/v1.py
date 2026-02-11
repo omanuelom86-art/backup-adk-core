@@ -26,6 +26,7 @@ from __future__ import annotations
 from datetime import datetime
 from datetime import timezone
 from typing import Any
+from typing import Optional
 import uuid
 
 from sqlalchemy import ForeignKeyConstraint
@@ -87,6 +88,9 @@ class StorageSession(Base):
   state: Mapped[MutableDict[str, Any]] = mapped_column(
       MutableDict.as_mutable(DynamicJSON), default={}
   )
+  title: Mapped[Optional[str]] = mapped_column(
+      String(DEFAULT_MAX_VARCHAR_LENGTH), nullable=True
+  )
 
   create_time: Mapped[datetime] = mapped_column(
       PreciseTimestamp, default=func.now()
@@ -147,6 +151,7 @@ class StorageSession(Base):
         state=state,
         events=events,
         last_update_time=self.get_update_timestamp(is_sqlite=is_sqlite),
+        title=self.title,
     )
 
 
