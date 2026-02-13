@@ -263,21 +263,17 @@ class DatabaseSessionService(BaseSessionService):
     """
     # Check the database schema version and set the _db_schema_version if
     # needed
-    if self._db_schema_version is not None:
-      return
-
     async with self._db_schema_lock:
       # Double-check after acquiring the lock
-      if self._db_schema_version is not None:
-        return
-      try:
-        async with self.db_engine.connect() as conn:
-          self._db_schema_version = await conn.run_sync(
-              _schema_check_utils.get_db_schema_version_from_connection
-          )
-      except Exception as e:
-        logger.error("Failed to inspect database tables: %s", e)
-        raise
+      if self._db_schema_version is None:
+        try:
+          async with self.db_engine.connect() as conn:
+            self._db_schema_version = await conn.run_sync(
+                _schema_check_utils.get_db_schema_version_from_connection
+            )
+        except Exception as e:
+          logger.error("Failed to inspect database tables: %s", e)
+          raise
 
     # Check if tables are created and create them if not
     if self._tables_created:
@@ -374,8 +370,7 @@ class DatabaseSessionService(BaseSessionService):
       # Store the session
       now = datetime.now(timezone.utc)
       is_sqlite = self.db_engine.dialect.name == _SQLITE_DIALECT
-      is_postgresql = self.db_engine.dialect.name == _POSTGRESQL_DIALECT
-      if is_sqlite or is_postgresql:
+      if is_sqlite:
         now = now.replace(tzinfo=None)
 
       storage_session = schema.StorageSession(
@@ -632,7 +627,7 @@ class DatabaseSessionService(BaseSessionService):
               event.timestamp, timezone.utc
           ).replace(tzinfo=None)
         else:
-          update_time = datetime.fromtimestamp(event.timestamp)
+          update_time = datetime.fromtimestamp(event.timestamp, timezone.utc)
         storage_session.update_time = update_time
         sql_session.add(schema.StorageEvent.from_event(session, event))
 
