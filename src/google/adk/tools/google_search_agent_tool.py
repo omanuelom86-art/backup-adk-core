@@ -25,7 +25,7 @@ from ..memory.in_memory_memory_service import InMemoryMemoryService
 from ..models.base_llm import BaseLlm
 from ..utils.context_utils import Aclosing
 from ._forwarding_artifact_service import ForwardingArtifactService
-from .agent_tool import AgentTool
+from ._search_agent_tool import _SearchAgentTool
 from .google_search_tool import google_search
 from .tool_context import ToolContext
 
@@ -47,7 +47,7 @@ def create_google_search_agent(model: Union[str, BaseLlm]) -> LlmAgent:
   )
 
 
-class GoogleSearchAgentTool(AgentTool):
+class GoogleSearchAgentTool(_SearchAgentTool):
   """A tool that wraps a sub-agent that only uses google_search tool.
 
   This is a workaround to support using google_search tool with other tools.
