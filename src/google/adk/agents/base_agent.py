@@ -46,6 +46,8 @@ from ..utils.context_utils import Aclosing
 from ..utils.feature_decorator import experimental
 from .base_agent_config import BaseAgentConfig
 from .callback_context import CallbackContext
+from .callback_pipeline import CallbackPipeline
+from .callback_pipeline import normalize_callbacks
 
 if TYPE_CHECKING:
   from .invocation_context import InvocationContext
@@ -404,30 +406,6 @@ class BaseAgent(BaseModel):
     invocation_context = parent_context.model_copy(update={'agent': self})
     return invocation_context
 
-  @property
-  def canonical_before_agent_callbacks(self) -> list[_SingleAgentCallback]:
-    """The resolved self.before_agent_callback field as a list of _SingleAgentCallback.
-
-    This method is only for use by Agent Development Kit.
-    """
-    if not self.before_agent_callback:
-      return []
-    if isinstance(self.before_agent_callback, list):
-      return self.before_agent_callback
-    return [self.before_agent_callback]
-
-  @property
-  def canonical_after_agent_callbacks(self) -> list[_SingleAgentCallback]:
-    """The resolved self.after_agent_callback field as a list of _SingleAgentCallback.
-
-    This method is only for use by Agent Development Kit.
-    """
-    if not self.after_agent_callback:
-      return []
-    if isinstance(self.after_agent_callback, list):
-      return self.after_agent_callback
-    return [self.after_agent_callback]
-
   async def _handle_before_agent_callback(
       self, ctx: InvocationContext
   ) -> Optional[Event]:
@@ -450,18 +428,12 @@ class BaseAgent(BaseModel):
 
     # If no overrides are provided from the plugins, further run the canonical
     # callbacks.
-    if (
-        not before_agent_callback_content
-        and self.canonical_before_agent_callbacks
-    ):
-      for callback in self.canonical_before_agent_callbacks:
-        before_agent_callback_content = callback(
-            callback_context=callback_context
-        )
-        if inspect.isawaitable(before_agent_callback_content):
-          before_agent_callback_content = await before_agent_callback_content
-        if before_agent_callback_content:
-          break
+    callbacks = normalize_callbacks(self.before_agent_callback)
+    if not before_agent_callback_content and callbacks:
+      pipeline = CallbackPipeline(callbacks)
+      before_agent_callback_content = await pipeline.execute(
+          callback_context=callback_context
+      )
 
     # Process the override content if exists, and further process the state
     # change if exists.
@@ -510,18 +482,12 @@ class BaseAgent(BaseModel):
 
     # If no overrides are provided from the plugins, further run the canonical
     # callbacks.
-    if (
-        not after_agent_callback_content
-        and self.canonical_after_agent_callbacks
-    ):
-      for callback in self.canonical_after_agent_callbacks:
-        after_agent_callback_content = callback(
-            callback_context=callback_context
-        )
-        if inspect.isawaitable(after_agent_callback_content):
-          after_agent_callback_content = await after_agent_callback_content
-        if after_agent_callback_content:
-          break
+    callbacks = normalize_callbacks(self.after_agent_callback)
+    if not after_agent_callback_content and callbacks:
+      pipeline = CallbackPipeline(callbacks)
+      after_agent_callback_content = await pipeline.execute(
+          callback_context=callback_context
+      )
 
     # Process the override content if exists, and further process the state
     # change if exists.

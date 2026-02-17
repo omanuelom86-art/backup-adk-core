@@ -34,6 +34,8 @@ import uuid
 from google.genai import types
 
 from ...agents.active_streaming_tool import ActiveStreamingTool
+from ...agents.callback_pipeline import CallbackPipeline
+from ...agents.callback_pipeline import normalize_callbacks
 from ...agents.invocation_context import InvocationContext
 from ...agents.live_request_queue import LiveRequestQueue
 from ...auth.auth_tool import AuthConfig
@@ -452,17 +454,16 @@ async def _execute_single_function_call_async(
     if error_response is not None:
       return error_response
 
-    for callback in agent.canonical_on_tool_error_callbacks:
-      error_response = callback(
-          tool=tool,
-          args=tool_args,
-          tool_context=tool_context,
-          error=error,
-      )
-      if inspect.isawaitable(error_response):
-        error_response = await error_response
-      if error_response is not None:
-        return error_response
+    callbacks = normalize_callbacks(agent.on_tool_error_callback)
+    pipeline = CallbackPipeline(callbacks)
+    error_response = await pipeline.execute(
+        tool=tool,
+        args=tool_args,
+        tool_context=tool_context,
+        error=error,
+    )
+    if error_response is not None:
+      return error_response
 
     return None
 
@@ -508,14 +509,11 @@ async def _execute_single_function_call_async(
     # Step 2: If no overrides are provided from the plugins, further run the
     # canonical callback.
     if function_response is None:
-      for callback in agent.canonical_before_tool_callbacks:
-        function_response = callback(
-            tool=tool, args=function_args, tool_context=tool_context
-        )
-        if inspect.isawaitable(function_response):
-          function_response = await function_response
-        if function_response:
-          break
+      callbacks = normalize_callbacks(agent.before_tool_callback)
+      pipeline = CallbackPipeline(callbacks)
+      function_response = await pipeline.execute(
+          tool=tool, args=function_args, tool_context=tool_context
+      )
 
     # Step 3: Otherwise, proceed calling the tool normally.
     if function_response is None:
@@ -549,17 +547,14 @@ async def _execute_single_function_call_async(
     # Step 5: If no overrides are provided from the plugins, further run the
     # canonical after_tool_callbacks.
     if altered_function_response is None:
-      for callback in agent.canonical_after_tool_callbacks:
-        altered_function_response = callback(
-            tool=tool,
-            args=function_args,
-            tool_context=tool_context,
-            tool_response=function_response,
-        )
-        if inspect.isawaitable(altered_function_response):
-          altered_function_response = await altered_function_response
-        if altered_function_response:
-          break
+      callbacks = normalize_callbacks(agent.after_tool_callback)
+      pipeline = CallbackPipeline(callbacks)
+      altered_function_response = await pipeline.execute(
+          tool=tool,
+          args=function_args,
+          tool_context=tool_context,
+          tool_response=function_response,
+      )
 
     # Step 6: If alternative response exists from after_tool_callback, use it
     # instead of the original function response.
@@ -678,14 +673,11 @@ async def _execute_single_function_call_live(
 
     # Handle before_tool_callbacks - iterate through the canonical callback
     # list
-    for callback in agent.canonical_before_tool_callbacks:
-      function_response = callback(
-          tool=tool, args=function_args, tool_context=tool_context
-      )
-      if inspect.isawaitable(function_response):
-        function_response = await function_response
-      if function_response:
-        break
+    callbacks = normalize_callbacks(agent.before_tool_callback)
+    pipeline = CallbackPipeline(callbacks)
+    function_response = await pipeline.execute(
+        tool=tool, args=function_args, tool_context=tool_context
+    )
 
     if function_response is None:
       function_response = await _process_function_live_helper(
@@ -699,17 +691,14 @@ async def _execute_single_function_call_live(
 
     # Calls after_tool_callback if it exists.
     altered_function_response = None
-    for callback in agent.canonical_after_tool_callbacks:
-      altered_function_response = callback(
-          tool=tool,
-          args=function_args,
-          tool_context=tool_context,
-          tool_response=function_response,
-      )
-      if inspect.isawaitable(altered_function_response):
-        altered_function_response = await altered_function_response
-      if altered_function_response:
-        break
+    callbacks = normalize_callbacks(agent.after_tool_callback)
+    pipeline = CallbackPipeline(callbacks)
+    altered_function_response = await pipeline.execute(
+        tool=tool,
+        args=function_args,
+        tool_context=tool_context,
+        tool_response=function_response,
+    )
 
     if altered_function_response is not None:
       function_response = altered_function_response

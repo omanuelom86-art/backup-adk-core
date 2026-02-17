@@ -38,6 +38,7 @@ from pydantic import model_validator
 from typing_extensions import override
 from typing_extensions import TypeAlias
 
+from .callback_pipeline import normalize_callbacks
 from ..code_executors.base_code_executor import BaseCodeExecutor
 from ..events.event import Event
 from ..flows.llm_flows.auto_flow import AutoFlow
@@ -613,27 +614,39 @@ class LlmAgent(BaseAgent):
   def canonical_before_model_callbacks(
       self,
   ) -> list[_SingleBeforeModelCallback]:
-    """The resolved self.before_model_callback field as a list of _SingleBeforeModelCallback.
+    """Deprecated: Use normalize_callbacks(self.before_model_callback).
 
-    This method is only for use by Agent Development Kit.
+    This property is deprecated and will be removed in a future version.
+    Use normalize_callbacks() from callback_pipeline module instead.
+
+    Returns:
+        List of before_model callbacks.
     """
-    if not self.before_model_callback:
-      return []
-    if isinstance(self.before_model_callback, list):
-      return self.before_model_callback
-    return [self.before_model_callback]
+    warnings.warn(
+        'canonical_before_model_callbacks is deprecated. '
+        'Use normalize_callbacks(self.before_model_callback) instead.',
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return normalize_callbacks(self.before_model_callback)
 
   @property
   def canonical_after_model_callbacks(self) -> list[_SingleAfterModelCallback]:
-    """The resolved self.after_model_callback field as a list of _SingleAfterModelCallback.
+    """Deprecated: Use normalize_callbacks(self.after_model_callback).
 
-    This method is only for use by Agent Development Kit.
+    This property is deprecated and will be removed in a future version.
+    Use normalize_callbacks() from callback_pipeline module instead.
+
+    Returns:
+        List of after_model callbacks.
     """
-    if not self.after_model_callback:
-      return []
-    if isinstance(self.after_model_callback, list):
-      return self.after_model_callback
-    return [self.after_model_callback]
+    warnings.warn(
+        'canonical_after_model_callbacks is deprecated. '
+        'Use normalize_callbacks(self.after_model_callback) instead.',
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return normalize_callbacks(self.after_model_callback)
 
   @property
   def canonical_on_model_error_callbacks(
@@ -653,43 +666,61 @@ class LlmAgent(BaseAgent):
   def canonical_before_tool_callbacks(
       self,
   ) -> list[BeforeToolCallback]:
-    """The resolved self.before_tool_callback field as a list of BeforeToolCallback.
+    """Deprecated: Use normalize_callbacks(self.before_tool_callback).
 
-    This method is only for use by Agent Development Kit.
+    This property is deprecated and will be removed in a future version.
+    Use normalize_callbacks() from callback_pipeline module instead.
+
+    Returns:
+        List of before_tool callbacks.
     """
-    if not self.before_tool_callback:
-      return []
-    if isinstance(self.before_tool_callback, list):
-      return self.before_tool_callback
-    return [self.before_tool_callback]
+    warnings.warn(
+        'canonical_before_tool_callbacks is deprecated. '
+        'Use normalize_callbacks(self.before_tool_callback) instead.',
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return normalize_callbacks(self.before_tool_callback)
 
   @property
   def canonical_after_tool_callbacks(
       self,
   ) -> list[AfterToolCallback]:
-    """The resolved self.after_tool_callback field as a list of AfterToolCallback.
+    """Deprecated: Use normalize_callbacks(self.after_tool_callback).
 
-    This method is only for use by Agent Development Kit.
+    This property is deprecated and will be removed in a future version.
+    Use normalize_callbacks() from callback_pipeline module instead.
+
+    Returns:
+        List of after_tool callbacks.
     """
-    if not self.after_tool_callback:
-      return []
-    if isinstance(self.after_tool_callback, list):
-      return self.after_tool_callback
-    return [self.after_tool_callback]
+    warnings.warn(
+        'canonical_after_tool_callbacks is deprecated. '
+        'Use normalize_callbacks(self.after_tool_callback) instead.',
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return normalize_callbacks(self.after_tool_callback)
 
   @property
   def canonical_on_tool_error_callbacks(
       self,
   ) -> list[OnToolErrorCallback]:
-    """The resolved self.on_tool_error_callback field as a list of OnToolErrorCallback.
+    """Deprecated: Use normalize_callbacks(self.on_tool_error_callback).
 
-    This method is only for use by Agent Development Kit.
+    This property is deprecated and will be removed in a future version.
+    Use normalize_callbacks() from callback_pipeline module instead.
+
+    Returns:
+        List of on_tool_error callbacks.
     """
-    if not self.on_tool_error_callback:
-      return []
-    if isinstance(self.on_tool_error_callback, list):
-      return self.on_tool_error_callback
-    return [self.on_tool_error_callback]
+    warnings.warn(
+        'canonical_on_tool_error_callbacks is deprecated. '
+        'Use normalize_callbacks(self.on_tool_error_callback) instead.',
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return normalize_callbacks(self.on_tool_error_callback)
 
   @property
   def _llm_flow(self) -> BaseLlmFlow:
