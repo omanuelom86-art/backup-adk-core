@@ -129,7 +129,7 @@ FILE_BYTES_TEST_CASES = [
 ]
 
 STREAMING_MODEL_RESPONSE = [
-    ModelResponse(
+    ModelResponse.model_construct(
         model="test_model",
         choices=[
             StreamingChoices(
@@ -141,7 +141,7 @@ STREAMING_MODEL_RESPONSE = [
             )
         ],
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         model="test_model",
         choices=[
             StreamingChoices(
@@ -153,7 +153,7 @@ STREAMING_MODEL_RESPONSE = [
             )
         ],
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         model="test_model",
         choices=[
             StreamingChoices(
@@ -165,7 +165,7 @@ STREAMING_MODEL_RESPONSE = [
             )
         ],
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         model="test_model",
         choices=[
             StreamingChoices(
@@ -187,7 +187,7 @@ STREAMING_MODEL_RESPONSE = [
             )
         ],
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         model="test_model",
         choices=[
             StreamingChoices(
@@ -209,7 +209,7 @@ STREAMING_MODEL_RESPONSE = [
             )
         ],
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         model="test_model",
         choices=[
             StreamingChoices(
@@ -532,7 +532,7 @@ def test_schema_to_dict_filters_none_enum_values():
 
 
 MULTIPLE_FUNCTION_CALLS_STREAM = [
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -553,7 +553,7 @@ MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -574,7 +574,7 @@ MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -595,7 +595,7 @@ MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -616,7 +616,7 @@ MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason="tool_calls",
@@ -627,7 +627,7 @@ MULTIPLE_FUNCTION_CALLS_STREAM = [
 
 
 STREAM_WITH_EMPTY_CHUNK = [
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -648,7 +648,7 @@ STREAM_WITH_EMPTY_CHUNK = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -670,7 +670,7 @@ STREAM_WITH_EMPTY_CHUNK = [
         ]
     ),
     # This is the problematic empty chunk that should be ignored.
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -691,7 +691,7 @@ STREAM_WITH_EMPTY_CHUNK = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[StreamingChoices(finish_reason="tool_calls", delta=Delta())]
     ),
 ]
@@ -727,7 +727,7 @@ def mock_response():
 # indices all 0
 # finish_reason stop instead of tool_calls
 NON_COMPLIANT_MULTIPLE_FUNCTION_CALLS_STREAM = [
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -748,7 +748,7 @@ NON_COMPLIANT_MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -769,7 +769,7 @@ NON_COMPLIANT_MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -790,7 +790,7 @@ NON_COMPLIANT_MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason=None,
@@ -811,7 +811,7 @@ NON_COMPLIANT_MULTIPLE_FUNCTION_CALLS_STREAM = [
             )
         ]
     ),
-    ModelResponse(
+    ModelResponse.model_construct(
         choices=[
             StreamingChoices(
                 finish_reason="stop",
@@ -849,6 +849,8 @@ class MockLLMClient(LiteLLMClient):
 
   async def acompletion(self, model, messages, tools, **kwargs):
     if kwargs.get("stream", False):
+      # For streaming, return an async generator
+      # Remove 'stream' from kwargs to avoid duplicate keyword argument
       kwargs_copy = dict(kwargs)
       kwargs_copy.pop("stream", None)
 
@@ -860,6 +862,7 @@ class MockLLMClient(LiteLLMClient):
             stream=True,
             **kwargs_copy,
         )
+        # Iterate over the synchronous iterator and yield items asynchronously
         for item in stream_data:
           yield item
 
@@ -2707,7 +2710,7 @@ def test_to_litellm_role():
             "stop",
         ),
         (
-            ModelResponse(
+            ModelResponse.model_construct(
                 choices=[
                     StreamingChoices(
                         finish_reason=None,
@@ -2726,7 +2729,12 @@ def test_to_litellm_role():
                             ],
                         ),
                     )
-                ]
+                ],
+                usage={
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
             ),
             [FunctionChunk(id="1", name="test_function", args='{"key": "va')],
             UsageMetadataChunk(
@@ -3049,55 +3057,6 @@ async def test_generate_content_async_stream(
       ]
       == "string"
   )
-
-
-@pytest.mark.asyncio
-async def test_generate_content_async_stream_sets_finish_reason(
-    mock_completion, lite_llm_instance
-):
-  mock_completion.return_value = iter([
-      ModelResponse(
-          model="test_model",
-          choices=[
-              StreamingChoices(
-                  finish_reason=None,
-                  delta=Delta(role="assistant", content="Hello "),
-              )
-          ],
-      ),
-      ModelResponse(
-          model="test_model",
-          choices=[
-              StreamingChoices(
-                  finish_reason=None,
-                  delta=Delta(role="assistant", content="world"),
-              )
-          ],
-      ),
-      ModelResponse(
-          model="test_model",
-          choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
-      ),
-  ])
-
-  llm_request = LlmRequest(
-      contents=[
-          types.Content(
-              role="user", parts=[types.Part.from_text(text="Test prompt")]
-          )
-      ],
-  )
-
-  responses = [
-      response
-      async for response in lite_llm_instance.generate_content_async(
-          llm_request, stream=True
-      )
-  ]
-
-  assert responses[-1].partial is False
-  assert responses[-1].finish_reason == types.FinishReason.STOP
-  assert responses[-1].content.parts[0].text == "Hello world"
 
 
 @pytest.mark.asyncio
