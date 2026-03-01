@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
@@ -33,8 +34,8 @@ from google.adk.auth.auth_schemes import AuthSchemeType
 from google.adk.auth.auth_schemes import ExtendedOAuth2
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.auth.credential_manager import CredentialManager
-from google.adk.auth.credential_manager import ServiceAccountCredentialExchanger
 from google.adk.auth.oauth2_discovery import AuthorizationServerMetadata
+from google.adk.tools.openapi_tool.auth.credential_exchangers.service_account_exchanger import ServiceAccountCredentialExchanger
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.tool_context import ToolContext
 import pytest
@@ -42,14 +43,59 @@ import pytest
 from .. import testing_utils
 
 
+def deepcopy_auth_config_mock(m):
+    """Deep copy helper for AuthConfig mock."""
+    new_m = Mock(spec=AuthConfig)
+    
+    # Copy attributes if they have been accessed/set on the original mock
+    # We focus on the ones used in tests
+    # Use shallow copy for Mocks to preserve identity for assertions
+    # Use deep copy for real objects to simulate correct behavior
+    
+    if hasattr(m, "auth_scheme"):
+         val = m.auth_scheme
+         if isinstance(val, Mock):
+             new_m.auth_scheme = val
+         else:
+             new_m.auth_scheme = copy.deepcopy(val)
+    
+    if hasattr(m, "raw_auth_credential"):
+         val = m.raw_auth_credential
+         if isinstance(val, Mock):
+             new_m.raw_auth_credential = val
+         else:
+             new_m.raw_auth_credential = copy.deepcopy(val)
+    else:
+         # Set default to None to avoid AttributeError if spec doesn't expose it
+         new_m.raw_auth_credential = None
+         
+    if hasattr(m, "exchanged_auth_credential"):
+         val = m.exchanged_auth_credential
+         if isinstance(val, Mock):
+             new_m.exchanged_auth_credential = val
+         else:
+             new_m.exchanged_auth_credential = copy.deepcopy(val)
+    else:
+         new_m.exchanged_auth_credential = None
+         
+    new_m.model_copy.side_effect = lambda **kwargs: deepcopy_auth_config_mock(new_m)
+    return new_m
+
+def create_auth_config_mock():
+  """Creates a mock AuthConfig that returns a deep copy on model_copy."""
+  m = Mock(spec=AuthConfig)
+  m.model_copy.side_effect = lambda **kwargs: deepcopy_auth_config_mock(m)
+  return m
+
+
 class TestCredentialManager:
   """Test suite for CredentialManager."""
 
   def test_init(self):
     """Test CredentialManager initialization."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     manager = CredentialManager(auth_config)
-    assert manager._auth_config == auth_config
+    assert manager._auth_config is not auth_config
 
   @pytest.mark.asyncio
   async def test_request_credential(self):
@@ -61,13 +107,13 @@ class TestCredentialManager:
     manager = CredentialManager(auth_config)
     await manager.request_credential(tool_context)
 
-    tool_context.request_credential.assert_called_once_with(auth_config)
+    tool_context.request_credential.assert_called_once_with(manager._auth_config)
 
   @pytest.mark.asyncio
   async def test_load_auth_credentials_success(self):
     """Test load_auth_credential with successful flow."""
     # Create mocks
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = None
     auth_config.exchanged_auth_credential = None
 
@@ -110,7 +156,7 @@ class TestCredentialManager:
   @pytest.mark.asyncio
   async def test_load_auth_credentials_no_credential(self):
     """Test load_auth_credential when no credential is available."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = None
     auth_config.exchanged_auth_credential = None
     # Add auth_scheme for the _is_client_credentials_flow method
@@ -139,9 +185,10 @@ class TestCredentialManager:
 
   @pytest.mark.asyncio
   async def test_load_existing_credential_already_exchanged(self):
-    """Test _load_existing_credential ignores shared config cache."""
-    auth_config = Mock(spec=AuthConfig)
+    """Test _load_existing_credential when credential is already exchanged."""
+    auth_config = create_auth_config_mock()
     mock_credential = Mock(spec=AuthCredential)
+    mock_credential.oauth2 = Mock()
     auth_config.exchanged_auth_credential = mock_credential
 
     tool_context = Mock()
@@ -156,7 +203,7 @@ class TestCredentialManager:
   @pytest.mark.asyncio
   async def test_load_existing_credential_with_credential_service(self):
     """Test _load_existing_credential with credential service."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.exchanged_auth_credential = None
 
     mock_credential = Mock(spec=AuthCredential)
@@ -194,13 +241,13 @@ class TestCredentialManager:
     manager = CredentialManager(auth_config)
     result = await manager._load_from_credential_service(tool_context)
 
-    tool_context.load_credential.assert_called_once_with(auth_config)
+    tool_context.load_credential.assert_called_once_with(manager._auth_config)
     assert result == mock_credential
 
   @pytest.mark.asyncio
   async def test_load_from_credential_service_no_service(self):
     """Test _load_from_credential_service when no credential service is available."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
 
     # Mock invocation context with no credential service
     invocation_context = Mock()
@@ -358,7 +405,7 @@ class TestCredentialManager:
         session=session_b,
         credential_service=None,
     )
-
+  
     tool_context_a = ToolContext(
         invocation_context_a, function_call_id="call_a"
     )
@@ -387,9 +434,10 @@ class TestCredentialManager:
     mock_oauth2_auth = Mock(spec=OAuth2Auth)
 
     mock_credential = Mock(spec=AuthCredential)
+    mock_credential.oauth2 = Mock()
     mock_credential.auth_type = AuthCredentialTypes.OAUTH2
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.auth_scheme = Mock()
 
     # Mock refresher
@@ -424,7 +472,7 @@ class TestCredentialManager:
     mock_credential = Mock(spec=AuthCredential)
     mock_credential.auth_type = AuthCredentialTypes.API_KEY
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
 
     manager = CredentialManager(auth_config)
 
@@ -443,9 +491,10 @@ class TestCredentialManager:
   async def test_is_credential_ready_api_key(self):
     """Test _is_credential_ready with API key credential."""
     mock_raw_credential = Mock(spec=AuthCredential)
+    mock_raw_credential.oauth2 = Mock()
     mock_raw_credential.auth_type = AuthCredentialTypes.API_KEY
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = mock_raw_credential
 
     manager = CredentialManager(auth_config)
@@ -457,9 +506,10 @@ class TestCredentialManager:
   async def test_is_credential_ready_oauth2(self):
     """Test _is_credential_ready with OAuth2 credential (needs processing)."""
     mock_raw_credential = Mock(spec=AuthCredential)
+    mock_raw_credential.oauth2 = Mock()
     mock_raw_credential.auth_type = AuthCredentialTypes.OAUTH2
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = mock_raw_credential
 
     manager = CredentialManager(auth_config)
@@ -473,7 +523,7 @@ class TestCredentialManager:
     auth_scheme = Mock()
     auth_scheme.type_ = AuthSchemeType.oauth2
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = None
     auth_config.auth_scheme = auth_scheme
 
@@ -488,7 +538,7 @@ class TestCredentialManager:
     auth_scheme = Mock()
     auth_scheme.type_ = AuthSchemeType.openIdConnect
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = None
     auth_config.auth_scheme = auth_scheme
 
@@ -503,7 +553,7 @@ class TestCredentialManager:
     auth_scheme = Mock()
     auth_scheme.type_ = AuthSchemeType.apiKey
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = None
     auth_config.auth_scheme = auth_scheme
 
@@ -519,7 +569,7 @@ class TestCredentialManager:
     mock_raw_credential.auth_type = AuthCredentialTypes.OAUTH2
     mock_raw_credential.oauth2 = None
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = mock_raw_credential
     auth_config.auth_scheme = Mock()
 
@@ -534,10 +584,10 @@ class TestCredentialManager:
   ):
     """Test _validate_credential with OAuth2 missing scheme info."""
     mock_raw_credential = Mock(spec=AuthCredential)
+    mock_raw_credential.oauth2 = Mock()
     mock_raw_credential.auth_type = AuthCredentialTypes.OAUTH2
-    mock_raw_credential.oauth2 = Mock(spec=OAuth2Auth)
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.raw_auth_credential = mock_raw_credential
     auth_config.auth_scheme = extended_oauth2_scheme
 
@@ -555,7 +605,7 @@ class TestCredentialManager:
       self, service_account_credential, oauth2_auth_scheme
   ):
     """Test _exchange_credential with service account credential."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.auth_scheme = oauth2_auth_scheme
 
     exchanged_credential = Mock(spec=AuthCredential)
@@ -584,7 +634,7 @@ class TestCredentialManager:
     mock_credential = Mock(spec=AuthCredential)
     mock_credential.auth_type = AuthCredentialTypes.API_KEY
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
 
     manager = CredentialManager(auth_config)
 
@@ -640,7 +690,7 @@ class TestCredentialManager:
       self, auth_server_metadata, extended_oauth2_scheme
   ):
     """Test _populate_auth_scheme successfully populates missing info."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.auth_scheme = extended_oauth2_scheme
 
     manager = CredentialManager(auth_config)
@@ -663,7 +713,7 @@ class TestCredentialManager:
   @pytest.mark.asyncio
   async def test_populate_auth_scheme_fail(self, extended_oauth2_scheme):
     """Test _populate_auth_scheme when auto-discovery fails."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.auth_scheme = extended_oauth2_scheme
 
     manager = CredentialManager(auth_config)
@@ -682,7 +732,7 @@ class TestCredentialManager:
   @pytest.mark.asyncio
   async def test_populate_auth_scheme_noop(self, implicit_oauth2_scheme):
     """Test _populate_auth_scheme when auth scheme info not missing."""
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.auth_scheme = implicit_oauth2_scheme
 
     manager = CredentialManager(auth_config)
@@ -705,11 +755,7 @@ class TestCredentialManager:
         )
     )
 
-    auth_config = Mock(spec=AuthConfig)
-    auth_config.auth_scheme = auth_scheme
-    auth_config.raw_auth_credential = None
-    auth_config.exchanged_auth_credential = None
-
+    auth_config = AuthConfig(auth_scheme=auth_scheme)
     manager = CredentialManager(auth_config)
 
     assert manager._is_client_credentials_flow() is True
@@ -730,11 +776,7 @@ class TestCredentialManager:
         )
     )
 
-    auth_config = Mock(spec=AuthConfig)
-    auth_config.auth_scheme = auth_scheme
-    auth_config.raw_auth_credential = None
-    auth_config.exchanged_auth_credential = None
-
+    auth_config = AuthConfig(auth_scheme=auth_scheme)
     manager = CredentialManager(auth_config)
 
     assert manager._is_client_credentials_flow() is False
@@ -750,11 +792,7 @@ class TestCredentialManager:
         grant_types_supported=["authorization_code", "client_credentials"],
     )
 
-    auth_config = Mock(spec=AuthConfig)
-    auth_config.auth_scheme = auth_scheme
-    auth_config.raw_auth_credential = None
-    auth_config.exchanged_auth_credential = None
-
+    auth_config = AuthConfig(auth_scheme=auth_scheme)
     manager = CredentialManager(auth_config)
 
     assert manager._is_client_credentials_flow() is True
@@ -770,11 +808,7 @@ class TestCredentialManager:
         grant_types_supported=["authorization_code"],
     )
 
-    auth_config = Mock(spec=AuthConfig)
-    auth_config.auth_scheme = auth_scheme
-    auth_config.raw_auth_credential = None
-    auth_config.exchanged_auth_credential = None
-
+    auth_config = AuthConfig(auth_scheme=auth_scheme)
     manager = CredentialManager(auth_config)
 
     assert manager._is_client_credentials_flow() is False
@@ -784,7 +818,7 @@ class TestCredentialManager:
     # Create a non-OAuth2/OIDC scheme
     auth_scheme = Mock()
 
-    auth_config = Mock(spec=AuthConfig)
+    auth_config = create_auth_config_mock()
     auth_config.auth_scheme = auth_scheme
     auth_config.raw_auth_credential = None
     auth_config.exchanged_auth_credential = None
