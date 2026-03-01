@@ -57,6 +57,7 @@ from .platform.thread import create_thread
 from .plugins.base_plugin import BasePlugin
 from .plugins.plugin_manager import PluginManager
 from .sessions.base_session_service import BaseSessionService
+from .sessions.base_session_service import GetSessionConfig
 from .sessions.in_memory_session_service import InMemorySessionService
 from .sessions.session import Session
 from .telemetry.tracing import tracer
@@ -393,7 +394,11 @@ class Runner:
     )
 
   async def _get_or_create_session(
-      self, *, user_id: str, session_id: str
+      self,
+      *,
+      user_id: str,
+      session_id: str,
+      get_session_config: Optional[GetSessionConfig] = None,
   ) -> Session:
     """Gets the session or creates it if auto-creation is enabled.
 
@@ -404,6 +409,7 @@ class Runner:
     Args:
       user_id: The user ID of the session.
       session_id: The session ID of the session.
+      get_session_config: Optional `GetSessionConfig` for retrieving the session.
 
     Returns:
       The existing or newly created `Session`.
@@ -413,7 +419,10 @@ class Runner:
         auto_create_session is False.
     """
     session = await self.session_service.get_session(
-        app_name=self.app_name, user_id=user_id, session_id=session_id
+        app_name=self.app_name,
+        user_id=user_id,
+        session_id=session_id,
+        config=get_session_config,
     )
     if not session:
       if self.auto_create_session:
@@ -535,7 +544,9 @@ class Runner:
     ) -> AsyncGenerator[Event, None]:
       with tracer.start_as_current_span('invocation'):
         session = await self._get_or_create_session(
-            user_id=user_id, session_id=session_id
+            user_id=user_id,
+            session_id=session_id,
+            get_session_config=run_config.get_session_config,
         )
 
         if not invocation_id and not new_message:
@@ -1060,7 +1071,9 @@ class Runner:
       )
     if not session:
       session = await self._get_or_create_session(
-          user_id=user_id, session_id=session_id
+          user_id=user_id,
+          session_id=session_id,
+          get_session_config=run_config.get_session_config,
       )
     invocation_context = self._new_invocation_context_for_live(
         session,
@@ -1232,7 +1245,10 @@ class Runner:
         Please use run_async() with proper configuration.
     """
     session = await self.session_service.get_session(
-        app_name=self.app_name, user_id=user_id, session_id=session_id
+        app_name=self.app_name,
+        user_id=user_id,
+        session_id=session_id,
+        config=run_config.get_session_config if run_config else None,
     )
     if not session:
       session = await self.session_service.create_session(
