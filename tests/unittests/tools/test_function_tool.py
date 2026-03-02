@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections.abc
+from typing import AsyncGenerator
+from typing import Generator
 from unittest.mock import MagicMock
 
 from google.adk.agents.invocation_context import InvocationContext
@@ -440,3 +443,39 @@ async def test_run_async_parameter_filtering(mock_tool_context):
   assert result == {"arg1": "test", "arg2": 42}
   # Explicitly verify that unexpected_param was filtered out and not passed to the function
   assert "unexpected_param" not in result
+
+
+@pytest.mark.asyncio
+async def test_run_async_streaming_generator():
+  """Test that run_async consumes the async generator and returns a list."""
+
+  async def streaming_tool(param: str) -> AsyncGenerator[str, None]:
+    yield f"part 1 {param}"
+    yield f"part 2 {param}"
+
+  tool = FunctionTool(streaming_tool)
+
+  result = await tool.run_async(
+      args={"param": "test"}, tool_context=MagicMock()
+  )
+
+  assert isinstance(result, list)
+  assert result == ["part 1 test", "part 2 test"]
+
+
+@pytest.mark.asyncio
+async def test_run_async_sync_generator():
+  """Test that run_async consumes the sync generator and returns a list."""
+
+  def sync_generator_tool(param: str) -> Generator[str, None, None]:
+    yield f"part 1 {param}"
+    yield f"part 2 {param}"
+
+  tool = FunctionTool(sync_generator_tool)
+
+  result = await tool.run_async(
+      args={"param": "test"}, tool_context=MagicMock()
+  )
+
+  assert isinstance(result, list)
+  assert result == ["part 1 test", "part 2 test"]
