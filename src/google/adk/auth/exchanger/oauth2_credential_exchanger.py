@@ -193,16 +193,21 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
       return ExchangeResult(auth_credential, False)
 
     try:
-      # Authlib already injects client_id for body-based client auth flows such
-      # as client_secret_post, so passing it here would duplicate the field.
-      tokens = client.fetch_token(
-          token_endpoint,
-          authorization_response=self._normalize_auth_uri(
+      fetch_token_kwargs = {
+          "authorization_response": self._normalize_auth_uri(
               auth_credential.oauth2.auth_response_uri
           ),
-          code=auth_credential.oauth2.auth_code,
-          grant_type=OAuthGrantType.AUTHORIZATION_CODE,
-      )
+          "code": auth_credential.oauth2.auth_code,
+          "grant_type": OAuthGrantType.AUTHORIZATION_CODE,
+      }
+      if auth_credential.oauth2.code_verifier:
+        fetch_token_kwargs["code_verifier"] = (
+            auth_credential.oauth2.code_verifier
+        )
+
+      # Authlib already injects client_id for body-based client auth flows such
+      # as client_secret_post, so passing it here would duplicate the field.
+      tokens = client.fetch_token(token_endpoint, **fetch_token_kwargs)
       update_credential_with_tokens(auth_credential, tokens)
       logger.debug("Successfully exchanged authorization code for access token")
     except Exception as e:

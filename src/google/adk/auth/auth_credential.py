@@ -84,6 +84,8 @@ class OAuth2Auth(BaseModelWithConfig):
   expires_at: Optional[int] = None
   expires_in: Optional[int] = None
   audience: Optional[str] = None
+  code_challenge_method: Optional[str] = None
+  code_verifier: Optional[str] = None
   token_endpoint_auth_method: Optional[
       Literal[
           "client_secret_basic",

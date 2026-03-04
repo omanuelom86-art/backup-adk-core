@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import secrets
 from typing import TYPE_CHECKING
 
+from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi.openapi.models import SecurityBase
 
 from .auth_credential import AuthCredential
@@ -197,6 +199,18 @@ class AuthHandler:
     }
     if auth_credential.oauth2.audience:
       params["audience"] = auth_credential.oauth2.audience
+    code_challenge_method = auth_credential.oauth2.code_challenge_method
+    if code_challenge_method:
+      if not auth_credential.oauth2.code_verifier:
+        auth_credential.oauth2.code_verifier = secrets.token_urlsafe(64)
+      params["code_challenge_method"] = code_challenge_method
+      if code_challenge_method == "S256":
+        params["code_challenge"] = create_s256_code_challenge(
+            auth_credential.oauth2.code_verifier
+        )
+      else:
+        params["code_challenge"] = auth_credential.oauth2.code_verifier
+
     uri, state = client.create_authorization_url(
         url=authorization_endpoint, **params
     )
