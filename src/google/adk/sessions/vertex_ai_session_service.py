@@ -85,6 +85,7 @@ class VertexAiSessionService(BaseSessionService):
       user_id: str,
       state: Optional[dict[str, Any]] = None,
       session_id: Optional[str] = None,
+      display_name: Optional[str] = None,
       **kwargs: Any,
   ) -> Session:
     """Creates a new session.
@@ -94,6 +95,7 @@ class VertexAiSessionService(BaseSessionService):
       user_id: The ID of the user.
       state: The initial state of the session.
       session_id: The ID of the session.
+      display_name: An optional display name for the session.
       **kwargs: Additional arguments to pass to the session creation. E.g. set
         expire_time='2025-10-01T00:00:00Z' to set the session expiration time.
         See https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1beta1/projects.locations.reasoningEngines.sessions
@@ -111,6 +113,8 @@ class VertexAiSessionService(BaseSessionService):
     reasoning_engine_id = self._get_reasoning_engine_id(app_name)
 
     config = {'session_state': state} if state else {}
+    if display_name is not None:
+      config['display_name'] = display_name
     config.update(kwargs)
     async with self._get_api_client() as api_client:
       api_response = await api_client.agent_engines.sessions.create(
@@ -128,6 +132,7 @@ class VertexAiSessionService(BaseSessionService):
         id=session_id,
         state=getattr(get_session_response, 'session_state', None) or {},
         last_update_time=get_session_response.update_time.timestamp(),
+        display_name=getattr(get_session_response, 'display_name', None),
     )
     return session
 
@@ -186,10 +191,6 @@ class VertexAiSessionService(BaseSessionService):
           state=getattr(get_session_response, 'session_state', None) or {},
           last_update_time=update_timestamp,
       )
-      # Preserve the entire event stream that Vertex returns rather than trying
-      # to discard events written milliseconds after the session resource was
-      # updated. Clock skew between those writes can otherwise drop tool_result
-      # events and permanently break the replayed conversation.
       async for event in events_iterator:
         session.events.append(_from_api_event(event))
 
@@ -224,6 +225,7 @@ class VertexAiSessionService(BaseSessionService):
                 id=api_session.name.split('/')[-1],
                 state=getattr(api_session, 'session_state', None) or {},
                 last_update_time=api_session.update_time.timestamp(),
+                display_name=getattr(api_session, 'display_name', None),
             )
         )
 

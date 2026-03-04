@@ -111,6 +111,9 @@ class StorageSession(Base):
       primary_key=True,
       default=lambda: str(uuid.uuid4()),
   )
+  display_name: Mapped[Optional[str]] = mapped_column(
+      String(DEFAULT_MAX_VARCHAR_LENGTH), nullable=True
+  )
 
   state: Mapped[MutableDict[str, Any]] = mapped_column(
       MutableDict.as_mutable(DynamicJSON), default={}
@@ -172,6 +175,7 @@ class StorageSession(Base):
         id=self.id,
         state=state,
         events=events,
+        display_name=self.display_name,
         last_update_time=self.get_update_timestamp(is_sqlite=is_sqlite),
     )
 

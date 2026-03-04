@@ -229,6 +229,10 @@ class CreateSessionRequest(common.BaseModel):
       default=None,
       description="A list of events to initialize the session with.",
   )
+  display_name: Optional[str] = Field(
+      default=None,
+      description="The display name of the session.",
+  )
 
 
 class SaveArtifactRequest(common.BaseModel):
@@ -658,6 +662,7 @@ class AdkWebServer:
       user_id: str,
       session_id: Optional[str] = None,
       state: Optional[dict[str, Any]] = None,
+      display_name: Optional[str] = None,
   ) -> Session:
     try:
       session = await self.session_service.create_session(
@@ -665,6 +670,7 @@ class AdkWebServer:
           user_id=user_id,
           state=state,
           session_id=session_id,
+          display_name=display_name,
       )
       logger.info("New session created: %s", session.id)
       return session
@@ -974,6 +980,7 @@ class AdkWebServer:
           user_id=user_id,
           state=req.state,
           session_id=req.session_id,
+          display_name=req.display_name,
       )
 
       if req.events:
