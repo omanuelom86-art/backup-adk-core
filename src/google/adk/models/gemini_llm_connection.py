@@ -139,6 +139,29 @@ class GeminiLlmConnection(BaseLlmConnection):
     else:
       raise ValueError('Unsupported input type: %s' % type(input))
 
+  @staticmethod
+  def _merge_grounding_metadata(
+      existing: types.GroundingMetadata | None,
+      new: types.GroundingMetadata | None,
+  ) -> types.GroundingMetadata | None:
+    """Merges two GroundingMetadata instances, accumulating list fields."""
+    if existing is None:
+      return new
+    if new is None:
+      return existing
+    existing_data = existing.model_dump(exclude_none=True)
+    new_data = new.model_dump(exclude_none=True)
+    for key, val in new_data.items():
+      if (
+          isinstance(val, list)
+          and key in existing_data
+          and isinstance(existing_data[key], list)
+      ):
+        existing_data[key] = existing_data[key] + val
+      else:
+        existing_data[key] = val
+    return types.GroundingMetadata(**existing_data)
+
   def __build_full_text_response(
       self,
       text: str,
@@ -192,7 +215,9 @@ class GeminiLlmConnection(BaseLlmConnection):
           # Extract grounding_metadata from server_content (for VertexAiSearchTool, etc.)
           grounding_metadata = message.server_content.grounding_metadata
           if grounding_metadata:
-            last_grounding_metadata = grounding_metadata
+            last_grounding_metadata = self._merge_grounding_metadata(
+                last_grounding_metadata, grounding_metadata
+            )
             # Warn if grounding_metadata is incomplete (has queries but no chunks)
             # This helps identify backend issues with Vertex AI Search
             if (
@@ -220,7 +245,6 @@ class GeminiLlmConnection(BaseLlmConnection):
                   text, last_grounding_metadata
               )
               text = ''
-              last_grounding_metadata = None
             yield llm_response
           # Note: in some cases, tool_call may arrive before
           # generation_complete, causing transcription to appear after
@@ -337,10 +361,7 @@ class GeminiLlmConnection(BaseLlmConnection):
               content=types.Content(role='model', parts=parts),
               grounding_metadata=last_grounding_metadata,
           )
-          # Note: last_grounding_metadata is NOT reset here because tool_call
-          # is part of an ongoing turn. The metadata persists until turn_complete
-          # or interrupted with break, ensuring subsequent messages in the same
-          # turn can access the grounding information.
+          last_grounding_metadata = None
         if message.session_resumption_update:
           logger.debug('Received session resumption message: %s', message)
           yield (

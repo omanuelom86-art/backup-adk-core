@@ -339,6 +339,7 @@ async def test_receive_transcript_finished_on_generation_complete(
   message1.server_content.output_transcription = None
   message1.server_content.turn_complete = False
   message1.server_content.generation_complete = False
+  message1.server_content.grounding_metadata = None
   message1.tool_call = None
   message1.session_resumption_update = None
 
@@ -353,6 +354,7 @@ async def test_receive_transcript_finished_on_generation_complete(
   )
   message2.server_content.turn_complete = False
   message2.server_content.generation_complete = False
+  message2.server_content.grounding_metadata = None
   message2.tool_call = None
   message2.session_resumption_update = None
 
@@ -365,6 +367,7 @@ async def test_receive_transcript_finished_on_generation_complete(
   message3.server_content.output_transcription = None
   message3.server_content.turn_complete = False
   message3.server_content.generation_complete = True
+  message3.server_content.grounding_metadata = None
   message3.tool_call = None
   message3.session_resumption_update = None
 
@@ -487,6 +490,7 @@ async def test_receive_handles_input_transcription_fragments(
   message1.server_content.output_transcription = None
   message1.server_content.turn_complete = False
   message1.server_content.generation_complete = False
+  message1.server_content.grounding_metadata = None
   message1.tool_call = None
   message1.session_resumption_update = None
 
@@ -501,6 +505,7 @@ async def test_receive_handles_input_transcription_fragments(
   message2.server_content.output_transcription = None
   message2.server_content.turn_complete = False
   message2.server_content.generation_complete = False
+  message2.server_content.grounding_metadata = None
   message2.tool_call = None
   message2.session_resumption_update = None
 
@@ -515,6 +520,7 @@ async def test_receive_handles_input_transcription_fragments(
   message3.server_content.output_transcription = None
   message3.server_content.turn_complete = False
   message3.server_content.generation_complete = False
+  message3.server_content.grounding_metadata = None
   message3.tool_call = None
   message3.session_resumption_update = None
 
@@ -556,6 +562,7 @@ async def test_receive_handles_output_transcription_fragments(
   )
   message1.server_content.turn_complete = False
   message1.server_content.generation_complete = False
+  message1.server_content.grounding_metadata = None
   message1.tool_call = None
   message1.session_resumption_update = None
 
@@ -570,6 +577,7 @@ async def test_receive_handles_output_transcription_fragments(
   )
   message2.server_content.turn_complete = False
   message2.server_content.generation_complete = False
+  message2.server_content.grounding_metadata = None
   message2.tool_call = None
   message2.session_resumption_update = None
 
@@ -584,6 +592,7 @@ async def test_receive_handles_output_transcription_fragments(
   )
   message3.server_content.turn_complete = False
   message3.server_content.generation_complete = False
+  message3.server_content.grounding_metadata = None
   message3.tool_call = None
   message3.session_resumption_update = None
 
@@ -960,6 +969,103 @@ async def test_receive_grounding_metadata_with_tool_call(
   assert tool_call_response is not None
   # The grounding_metadata should be carried over to tool_call
   assert tool_call_response.grounding_metadata == mock_grounding_metadata
+
+
+@pytest.mark.asyncio
+async def test_receive_grounding_metadata_reset_after_tool_call(
+    gemini_connection, mock_gemini_session
+):
+  """Test that grounding_metadata is reset after a tool_call is yielded."""
+  mock_grounding_metadata = types.GroundingMetadata(
+      retrieval_queries=['test query'],
+  )
+
+  message1 = _create_mock_receive_message(
+      grounding_metadata=mock_grounding_metadata
+  )
+
+  mock_function_call = types.FunctionCall(
+      name='test_function', args={'param': 'value'}
+  )
+  mock_tool_call = mock.Mock()
+  mock_tool_call.function_calls = [mock_function_call]
+  message2 = _create_mock_receive_message(tool_call=mock_tool_call)
+  message2.server_content = None
+
+  message3 = _create_mock_receive_message(turn_complete=True)
+
+  async def mock_receive_generator():
+    yield message1
+    yield message2
+    yield message3
+
+  receive_mock = mock.Mock(return_value=mock_receive_generator())
+  mock_gemini_session.receive = receive_mock
+
+  responses = [resp async for resp in gemini_connection.receive()]
+
+  tool_call_response = next(
+      (r for r in responses if r.content and r.content.parts[0].function_call),
+      None,
+  )
+  assert tool_call_response is not None
+  assert tool_call_response.grounding_metadata == mock_grounding_metadata
+
+  turn_complete_response = next((r for r in responses if r.turn_complete), None)
+  assert turn_complete_response is not None
+  assert turn_complete_response.grounding_metadata is None
+
+
+@pytest.mark.asyncio
+async def test_receive_grounding_metadata_accumulates_across_messages(
+    gemini_connection, mock_gemini_session
+):
+  """Test that grounding_metadata is accumulated across messages in a turn."""
+  grounding1 = types.GroundingMetadata(
+      retrieval_queries=['query1'],
+  )
+  grounding2 = types.GroundingMetadata(
+      retrieval_queries=['query2'],
+      grounding_chunks=[
+          types.GroundingChunk(
+              web=types.GroundingChunkWeb(uri='https://example.com')
+          )
+      ],
+  )
+
+  mock_content1 = types.Content(
+      role='model', parts=[types.Part.from_text(text='part1')]
+  )
+  message1 = _create_mock_receive_message(
+      model_turn=mock_content1, grounding_metadata=grounding1
+  )
+
+  mock_content2 = types.Content(
+      role='model', parts=[types.Part.from_text(text=' part2')]
+  )
+  message2 = _create_mock_receive_message(
+      model_turn=mock_content2, grounding_metadata=grounding2
+  )
+
+  message3 = _create_mock_receive_message(turn_complete=True)
+
+  async def mock_receive_generator():
+    yield message1
+    yield message2
+    yield message3
+
+  receive_mock = mock.Mock(return_value=mock_receive_generator())
+  mock_gemini_session.receive = receive_mock
+
+  responses = [resp async for resp in gemini_connection.receive()]
+
+  turn_complete_response = next((r for r in responses if r.turn_complete), None)
+  assert turn_complete_response is not None
+  merged = turn_complete_response.grounding_metadata
+  assert merged is not None
+  assert merged.retrieval_queries == ['query1', 'query2']
+  assert len(merged.grounding_chunks) == 1
+  assert merged.grounding_chunks[0].web.uri == 'https://example.com'
 
 
 @pytest.mark.asyncio
