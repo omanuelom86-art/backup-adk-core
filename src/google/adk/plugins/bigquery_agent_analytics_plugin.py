@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import abc
 import asyncio
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,7 @@ from typing import Awaitable
 from typing import Callable
 from typing import Optional
 from typing import TYPE_CHECKING
+from typing import Union
 import uuid
 import weakref
 
@@ -503,9 +505,30 @@ class BigQueryLoggerConfig:
   content_formatter: Optional[Callable[[Any, str], Any]] = None
   # If provided, large content (images, audio, video, large text) will be offloaded to this GCS bucket.
   gcs_bucket_name: Optional[str] = None
-  # If provided, this connection ID will be used as the authorizer for ObjectRef columns.
-  # Format: "location.connection_id" (e.g. "us.my-connection")
+  # If provided, this connection ID will be used as the authorizer for
+  # ObjectRef columns and for BigLake Iceberg table creation.
+  # Accepted formats:
+  #   - "location.connection" (e.g. "us.my-connection")
+  #   - "project.location.connection" (e.g. "my-project.us.my-connection")
+  #   - Full resource path ("projects/P/locations/L/connections/C")
+  # For BigLake, the short forms are normalized to the full resource path.
   connection_id: Optional[str] = None
+  # If provided, the table will be created as a BigLake managed table
+  # for Apache Iceberg.  Requires ``connection_id`` to be set as well.
+  # Format: "gs://bucket/path_to_table/"
+  #
+  # NOTE: Data is written via the BigQuery legacy streaming API
+  # (insertAll / insert_rows_json) because the Storage Write API does
+  # not yet support BigLake Iceberg tables.  Rows are immediately
+  # queryable within BigQuery, but Iceberg metadata (used by
+  # open-source engines such as Spark/Trino) may take up to ~90 minutes
+  # to refresh.  If near-real-time cross-engine visibility is required,
+  # consider a DML/load-job ingestion path instead.
+  biglake_storage_uri: Optional[str] = None
+  # Whether to apply time-based partitioning for BigLake Iceberg tables.
+  # BigLake Iceberg time partitioning is a preview feature and may not be
+  # available in all projects/regions.  Defaults to False (skipped).
+  biglake_time_partitioning: bool = False
 
   # Toggle for session metadata (e.g. gchat thread-id)
   log_session_metadata: bool = True
@@ -1201,6 +1224,254 @@ class BatchProcessor:
         pass
 
 
+class LegacyStreamingBatchProcessor:
+  """Batches and writes events via the legacy streaming API.
+
+  Used for BigLake Iceberg tables where the Storage Write API v2
+  (Arrow format) is not supported.  Uses ``client.insert_rows_json()``
+  which handles Iceberg's internal identity columns transparently.
+  """
+
+  def __init__(
+      self,
+      bq_client: bigquery.Client,
+      full_table_id: str,
+      batch_size: int,
+      flush_interval: float,
+      retry_config: RetryConfig,
+      queue_max_size: int,
+      shutdown_timeout: float,
+      executor: ThreadPoolExecutor,
+  ):
+    self.bq_client = bq_client
+    self.full_table_id = full_table_id
+    self.batch_size = batch_size
+    self.flush_interval = flush_interval
+    self.retry_config = retry_config
+    self.shutdown_timeout = shutdown_timeout
+    self._executor = executor
+    self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+        maxsize=queue_max_size
+    )
+    self._batch_processor_task: Optional[asyncio.Task] = None
+    self._shutdown = False
+
+  async def flush(self) -> None:
+    """Flushes the queue by waiting for it to be empty."""
+    if self._queue.empty():
+      return
+    await self._queue.join()
+
+  async def start(self):
+    """Starts the batch writer worker task."""
+    if self._batch_processor_task is None:
+      self._batch_processor_task = asyncio.create_task(self._batch_writer())
+
+  async def append(self, row: dict[str, Any]) -> None:
+    """Appends a row to the queue for batching."""
+    try:
+      self._queue.put_nowait(row)
+    except asyncio.QueueFull:
+      logger.warning("BigQuery log queue full, dropping event.")
+
+  @staticmethod
+  def _prepare_rows_json(
+      rows: list[dict[str, Any]],
+  ) -> list[dict[str, Any]]:
+    """Converts row dicts to JSON-serializable format for BigLake.
+
+    BigLake Iceberg STRING columns cannot accept dict/list values
+    directly via ``insert_rows_json``.  This method serializes all
+    non-scalar Python values (dict, list) to JSON strings and
+    converts datetime objects to ISO format.
+
+    Args:
+        rows: list of row dictionaries.
+
+    Returns:
+        list of JSON-serializable row dictionaries.
+    """
+    prepared = []
+    for row in rows:
+      out = {}
+      for key, value in row.items():
+        if isinstance(value, datetime):
+          out[key] = value.isoformat()
+        elif isinstance(value, (dict, list)):
+          try:
+            out[key] = json.dumps(value)
+          except (TypeError, ValueError):
+            out[key] = str(value)
+        else:
+          out[key] = value
+      prepared.append(out)
+    return prepared
+
+  async def _batch_writer(self) -> None:
+    """Worker task that batches and writes rows via legacy streaming."""
+    while not self._shutdown or not self._queue.empty():
+      batch = []
+      try:
+        if self._shutdown:
+          try:
+            first_item = self._queue.get_nowait()
+          except asyncio.QueueEmpty:
+            break
+        else:
+          first_item = await asyncio.wait_for(
+              self._queue.get(), timeout=self.flush_interval
+          )
+
+        if first_item is _SHUTDOWN_SENTINEL:
+          self._queue.task_done()
+          continue
+
+        batch.append(first_item)
+
+        while len(batch) < self.batch_size:
+          try:
+            item = self._queue.get_nowait()
+            if item is _SHUTDOWN_SENTINEL:
+              self._queue.task_done()
+              continue
+            batch.append(item)
+          except asyncio.QueueEmpty:
+            break
+
+        if batch:
+          try:
+            await self._write_rows_with_retry(batch)
+          finally:
+            for _ in batch:
+              self._queue.task_done()
+
+      except asyncio.TimeoutError:
+        continue
+      except asyncio.CancelledError:
+        logger.info("Legacy streaming batch writer task cancelled.")
+        break
+      except Exception as e:
+        logger.error(
+            "Error in legacy streaming batch writer: %s",
+            e,
+            exc_info=True,
+        )
+        if not self._shutdown:
+          try:
+            await asyncio.sleep(1)
+          except (asyncio.CancelledError, RuntimeError):
+            break
+        else:
+          break
+
+  async def _write_rows_with_retry(self, rows: list[dict[str, Any]]) -> None:
+    """Writes rows via insert_rows_json with retry logic."""
+    attempt = 0
+    delay = self.retry_config.initial_delay
+    prepared = self._prepare_rows_json(rows)
+    loop = asyncio.get_running_loop()
+
+    while attempt <= self.retry_config.max_retries:
+      try:
+
+        def do_insert():
+          return self.bq_client.insert_rows_json(self.full_table_id, prepared)
+
+        errors = await loop.run_in_executor(self._executor, do_insert)
+        if not errors:
+          return
+        logger.error(
+            "BigQuery legacy streaming insert errors: %s",
+            errors,
+        )
+        return
+
+      except (
+          ServiceUnavailable,
+          TooManyRequests,
+          InternalServerError,
+      ) as e:
+        attempt += 1
+        if attempt > self.retry_config.max_retries:
+          logger.error(
+              "BigQuery legacy streaming batch dropped"
+              " after %s attempts. Last error: %s",
+              self.retry_config.max_retries + 1,
+              e,
+          )
+          return
+        sleep_time = min(
+            delay * (1 + random.random()),
+            self.retry_config.max_delay,
+        )
+        logger.warning(
+            "BigQuery legacy streaming write failed"
+            " (Attempt %s), retrying in %.2fs... Error: %s",
+            attempt,
+            sleep_time,
+            e,
+        )
+        await asyncio.sleep(sleep_time)
+        delay *= self.retry_config.multiplier
+      except Exception as e:
+        logger.error(
+            "Unexpected BigQuery legacy streaming error (Dropping batch): %s",
+            e,
+            exc_info=True,
+        )
+        return
+
+  async def shutdown(self, timeout: float = 5.0) -> None:
+    """Shuts down the processor, draining the queue."""
+    self._shutdown = True
+    logger.info(
+        "LegacyStreamingBatchProcessor shutting down, draining queue..."
+    )
+
+    try:
+      self._queue.put_nowait(_SHUTDOWN_SENTINEL)
+    except asyncio.QueueFull:
+      pass
+
+    if self._batch_processor_task:
+      try:
+        await asyncio.wait_for(self._batch_processor_task, timeout=timeout)
+      except asyncio.TimeoutError:
+        logger.warning(
+            "LegacyStreamingBatchProcessor shutdown timed"
+            " out, cancelling worker."
+        )
+        self._batch_processor_task.cancel()
+        try:
+          await self._batch_processor_task
+        except asyncio.CancelledError:
+          pass
+      except Exception as e:
+        logger.error(
+            "Error during LegacyStreamingBatchProcessor shutdown: %s",
+            e,
+        )
+
+  async def close(self) -> None:
+    """Closes the processor and flushes remaining items."""
+    if self._shutdown:
+      return
+    self._shutdown = True
+    try:
+      await asyncio.wait_for(self._queue.join(), timeout=self.shutdown_timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+      logger.warning(
+          "Timeout waiting for legacy streaming batch"
+          " queue to empty on shutdown."
+      )
+    if self._batch_processor_task and not self._batch_processor_task.done():
+      self._batch_processor_task.cancel()
+      try:
+        await self._batch_processor_task
+      except asyncio.CancelledError:
+        pass
+
+
 # ==============================================================================
 # HELPER: CONTENT PARSER (Length Limits Only)
 # ==============================================================================
@@ -1453,9 +1724,89 @@ class HybridContentParser:
     return json_payload, content_parts, is_truncated
 
 
-def _get_events_schema() -> list[bigquery.SchemaField]:
+def _replace_json_with_string(
+    fields: list[bigquery.SchemaField],
+) -> list[bigquery.SchemaField]:
+  """Replaces JSON and RECORD fields with STRING (for BigLake Iceberg).
+
+  BigLake Iceberg tables do not support JSON or nested RECORD types
+  via any streaming API.  This function converts:
+    - JSON fields → STRING
+    - REPEATED RECORD fields → STRING (JSON-serialized array)
+    - NULLABLE/REQUIRED RECORD fields → STRING (JSON-serialized object)
+  """
+  result = []
+  for f in fields:
+    if f.field_type == "JSON":
+      result.append(
+          bigquery.SchemaField(
+              f.name,
+              "STRING",
+              mode=f.mode,
+              description=f.description,
+          )
+      )
+    elif f.field_type in ("RECORD", "STRUCT"):
+      # Flatten nested RECORD/STRUCT to STRING for BigLake Iceberg.
+      result.append(
+          bigquery.SchemaField(
+              f.name,
+              "STRING",
+              mode=f.mode if f.mode != "REPEATED" else "NULLABLE",
+              description=f.description,
+          )
+      )
+    else:
+      result.append(f)
+  return result
+
+
+def _normalize_biglake_connection_id(
+    connection_id: str, project_id: str
+) -> str:
+  """Normalizes a connection ID to the full resource path for BigLake.
+
+  BigLakeConfiguration.connection_id requires the format:
+    projects/{project}/locations/{location}/connections/{connection}
+
+  Accepts:
+    - Full resource path (returned as-is)
+    - "project.location.connection" (e.g. "my-project.us.my-connection")
+    - "location.connection" (e.g. "us.my-connection") — uses project_id
+
+  Args:
+    connection_id: The connection ID in short or full format.
+    project_id: The Google Cloud project ID for expansion.
+
+  Returns:
+    The fully-qualified connection resource path.
+
+  Raises:
+    ValueError: If the connection_id format is unrecognized.
+  """
+  if connection_id.startswith("projects/"):
+    return connection_id
+  parts = connection_id.split(".")
+  if len(parts) == 3:
+    proj, location, conn_name = parts
+    return f"projects/{proj}/locations/{location}/connections/{conn_name}"
+  if len(parts) == 2:
+    location, conn_name = parts
+    return f"projects/{project_id}/locations/{location}/connections/{conn_name}"
+  raise ValueError(
+      f"Unrecognized connection_id format: '{connection_id}'. "
+      "Expected 'location.connection_name' (e.g. 'us.my-conn'), "
+      "'project.location.connection_name' "
+      "(e.g. 'my-project.us.my-conn'), or full resource path "
+      "'projects/PROJECT/locations/LOCATION/connections/CONNECTION'."
+  )
+
+
+def _get_events_schema(
+    biglake: bool = False,
+) -> list[bigquery.SchemaField]:
   """Returns the BigQuery schema for the events table."""
-  return [
+  schema = [
       bigquery.SchemaField(
           "timestamp",
           "TIMESTAMP",
@@ -1682,6 +2033,9 @@ def _get_events_schema() -> list[bigquery.SchemaField]:
           ),
       ),
   ]
+  if biglake:
+    schema = _replace_json_with_string(schema)
+  return schema
 
 
 # ==============================================================================
@@ -1796,12 +2150,11 @@ WHERE
 # ==============================================================================
 # MAIN PLUGIN
 # ==============================================================================
-@dataclass
+@dataclass(kw_only=True)
 class _LoopState:
   """Holds resources bound to a specific event loop."""
 
-  write_client: BigQueryWriteAsyncClient
-  batch_processor: BatchProcessor
+  writer: "EventWriter"
 
 
 @dataclass(kw_only=True)
@@ -1819,6 +2172,250 @@ class EventData:
   error_message: Optional[str] = None
   extra_attributes: dict[str, Any] = field(default_factory=dict)
   trace_id_override: Optional[str] = None
+
+
+class AnalyticsTableBackend(abc.ABC):
+  """Abstract backend for BigQuery analytics table operations."""
+
+  def __init__(self, plugin: "BigQueryAgentAnalyticsPlugin"):
+    self._plugin = plugin
+
+  @abc.abstractmethod
+  def build_schema(self) -> list[bigquery.SchemaField]:
+    ...
+
+  @abc.abstractmethod
+  def maybe_build_arrow_schema(
+      self, schema: list[bigquery.SchemaField]
+  ) -> Optional[pa.Schema]:
+    ...
+
+  @abc.abstractmethod
+  def prepare_table_for_create(self, table: bigquery.Table) -> bigquery.Table:
+    ...
+
+  @abc.abstractmethod
+  async def create_loop_state(
+      self, loop: asyncio.AbstractEventLoop
+  ) -> _LoopState:
+    ...
+
+
+class NativeBigQueryBackend(AnalyticsTableBackend):
+  """Backend for native BigQuery tables using Storage Write API."""
+
+  def build_schema(self) -> list[bigquery.SchemaField]:
+    return _get_events_schema(biglake=False)
+
+  def maybe_build_arrow_schema(
+      self, schema: list[bigquery.SchemaField]
+  ) -> Optional[pa.Schema]:
+    arrow_schema = to_arrow_schema(schema)
+    if not arrow_schema:
+      raise RuntimeError("Failed to convert BigQuery schema to Arrow schema.")
+    return arrow_schema
+
+  def prepare_table_for_create(self, table: bigquery.Table) -> bigquery.Table:
+    table.time_partitioning = bigquery.TimePartitioning(
+        type_=bigquery.TimePartitioningType.DAY,
+        field="timestamp",
+    )
+    table.clustering_fields = self._plugin.config.clustering_fields
+    return table
+
+  async def create_loop_state(
+      self, loop: asyncio.AbstractEventLoop
+  ) -> _LoopState:
+    plugin = self._plugin
+
+    def get_credentials():
+      creds, project_id = google.auth.default(
+          scopes=["https://www.googleapis.com/auth/cloud-platform"]
+      )
+      return creds, project_id
+
+    creds, project_id = await loop.run_in_executor(
+        plugin._executor, get_credentials
+    )
+    quota_project_id = getattr(creds, "quota_project_id", None)
+    options = (
+        client_options.ClientOptions(quota_project_id=quota_project_id)
+        if quota_project_id
+        else None
+    )
+    client_info = gapic_client_info.ClientInfo(
+        user_agent=f"google-adk-bq-logger/{__version__}"
+    )
+
+    write_client = BigQueryWriteAsyncClient(
+        credentials=creds,
+        client_info=client_info,
+        client_options=options,
+    )
+
+    if not plugin._write_stream_name:
+      plugin._write_stream_name = (
+          f"projects/{plugin.project_id}"
+          f"/datasets/{plugin.dataset_id}"
+          f"/tables/{plugin.table_id}/_default"
+      )
+
+    batch_processor = BatchProcessor(
+        write_client=write_client,
+        arrow_schema=plugin.arrow_schema,
+        write_stream=plugin._write_stream_name,
+        batch_size=plugin.config.batch_size,
+        flush_interval=plugin.config.batch_flush_interval,
+        retry_config=plugin.config.retry_config,
+        queue_max_size=plugin.config.queue_max_size,
+        shutdown_timeout=plugin.config.shutdown_timeout,
+    )
+    await batch_processor.start()
+
+    writer = StorageWriteApiWriter(write_client, batch_processor)
+    return _LoopState(writer=writer)
+
+
+class BigLakeIcebergBackend(AnalyticsTableBackend):
+  """Backend for BigLake Iceberg managed tables."""
+
+  def build_schema(self) -> list[bigquery.SchemaField]:
+    return _get_events_schema(biglake=True)
+
+  def maybe_build_arrow_schema(
+      self, schema: list[bigquery.SchemaField]
+  ) -> Optional[pa.Schema]:
+    return None
+
+  def prepare_table_for_create(self, table: bigquery.Table) -> bigquery.Table:
+    from google.cloud.bigquery.table import BigLakeConfiguration
+
+    plugin = self._plugin
+    if plugin.config.biglake_time_partitioning:
+      table.time_partitioning = bigquery.TimePartitioning(
+          type_=bigquery.TimePartitioningType.DAY,
+          field="timestamp",
+      )
+    table.clustering_fields = plugin.config.clustering_fields
+    biglake_conn_id = _normalize_biglake_connection_id(
+        plugin.config.connection_id, plugin.project_id
+    )
+    table.biglake_configuration = BigLakeConfiguration(
+        connection_id=biglake_conn_id,
+        storage_uri=plugin.config.biglake_storage_uri,
+        file_format="PARQUET",
+        table_format="ICEBERG",
+    )
+    return table
+
+  async def create_loop_state(
+      self, loop: asyncio.AbstractEventLoop
+  ) -> _LoopState:
+    plugin = self._plugin
+    batch_processor = LegacyStreamingBatchProcessor(
+        bq_client=plugin.client,
+        full_table_id=plugin.full_table_id,
+        batch_size=plugin.config.batch_size,
+        flush_interval=plugin.config.batch_flush_interval,
+        retry_config=plugin.config.retry_config,
+        queue_max_size=plugin.config.queue_max_size,
+        shutdown_timeout=plugin.config.shutdown_timeout,
+        executor=plugin._executor,
+    )
+    await batch_processor.start()
+
+    writer = LegacyStreamingWriter(batch_processor)
+    return _LoopState(writer=writer)
+
+
+class EventWriter(abc.ABC):
+  """Internal interface for writing analytics events."""
+
+  async def start(self) -> None:
+    return None
+
+  @abc.abstractmethod
+  async def append(self, row: dict[str, Any]) -> None:
+    ...
+
+  @abc.abstractmethod
+  async def flush(self) -> None:
+    ...
+
+  @abc.abstractmethod
+  async def shutdown(self, timeout: float) -> None:
+    ...
+
+  @abc.abstractmethod
+  async def close(self) -> None:
+    ...
+
+  @property
+  def write_stream(self) -> Optional[str]:
+    return None
+
+  def atexit_processor(self) -> Any | None:
+    return None
+
+
+class StorageWriteApiWriter(EventWriter):
+  """Writer for native BigQuery tables using Storage Write API."""
+
+  def __init__(
+      self,
+      write_client: BigQueryWriteAsyncClient,
+      batch_processor: BatchProcessor,
+  ):
+    self._write_client = write_client
+    self._batch_processor = batch_processor
+
+  async def append(self, row: dict[str, Any]) -> None:
+    await self._batch_processor.append(row)
+
+  async def flush(self) -> None:
+    await self._batch_processor.flush()
+
+  async def shutdown(self, timeout: float) -> None:
+    await self._batch_processor.shutdown(timeout=timeout)
+
+  async def close(self) -> None:
+    try:
+      await self._batch_processor.close()
+    finally:
+      if getattr(self._write_client, "transport", None):
+        await self._write_client.transport.close()
+
+  @property
+  def write_stream(self) -> Optional[str]:
+    return self._batch_processor.write_stream
+
+  def atexit_processor(self) -> Any | None:
+    return self._batch_processor
+
+
+class LegacyStreamingWriter(EventWriter):
+  """Writer for BigLake Iceberg tables using legacy streaming."""
+
+  def __init__(
+      self,
+      batch_processor: LegacyStreamingBatchProcessor,
+  ):
+    self._batch_processor = batch_processor
+
+  async def append(self, row: dict[str, Any]) -> None:
+    await self._batch_processor.append(row)
+
+  async def flush(self) -> None:
+    await self._batch_processor.flush()
+
+  async def shutdown(self, timeout: float) -> None:
+    await self._batch_processor.shutdown(timeout=timeout)
+
+  async def close(self) -> None:
+    await self._batch_processor.close()
+
+  def atexit_processor(self) -> Any | None:
+    return self._batch_processor
 
 
 class BigQueryAgentAnalyticsPlugin(BasePlugin):
@@ -1862,6 +2459,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self.table_id = table_id or self.config.table_id
     self.location = location
 
+    if self.config.biglake_storage_uri and not self.config.connection_id:
+      raise ValueError(
+          "connection_id is required when biglake_storage_uri is set."
+      )
+
     self._started = False
     self._startup_error: Optional[Exception] = None
     self._is_shutting_down = False
@@ -1875,7 +2477,25 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._schema = None
     self.arrow_schema = None
     self._init_pid = os.getpid()
+    self._backend: Optional[AnalyticsTableBackend] = None
     _LIVE_PLUGINS.add(self)
+
+  def _make_backend(self) -> AnalyticsTableBackend:
+    """Creates the appropriate backend based on configuration."""
+    if self.is_biglake:
+      return BigLakeIcebergBackend(self)
+    return NativeBigQueryBackend(self)
+
+  @property
+  def backend(self) -> AnalyticsTableBackend:
+    """Returns the backend, creating it lazily if needed."""
+    if self._backend is None:
+      self._backend = self._make_backend()
+    return self._backend
+
+  @property
+  def is_biglake(self) -> bool:
+    return self.config.biglake_storage_uri is not None
 
   def _cleanup_stale_loop_states(self) -> None:
     """Removes entries for event loops that have been closed."""
@@ -1914,24 +2534,37 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     return super().__getattribute__(name)
 
   @property
-  def _batch_processor_prop(self) -> Optional["BatchProcessor"]:
-    """The batch processor for the current event loop."""
+  def _batch_processor_prop(
+      self,
+  ) -> Optional["Union[BatchProcessor, LegacyStreamingBatchProcessor]"]:
+    """The batch processor for the current event loop.
+
+    Compatibility surface — routes through the writer's
+    atexit_processor() hook.
+    """
+    w = self._writer_prop
+    return w.atexit_processor() if w else None
+
+  @property
+  def _write_client_prop(self) -> Optional["BigQueryWriteAsyncClient"]:
+    """The write client for the current event loop.
+
+    Compatibility surface — returns the write client from a
+    StorageWriteApiWriter, or None for other writer types.
+    """
+    w = self._writer_prop
+    if w and isinstance(w, StorageWriteApiWriter):
+      return w._write_client
+    return None
+
+  @property
+  def _writer_prop(self) -> Optional["EventWriter"]:
+    """The writer for the current event loop."""
     try:
       loop = asyncio.get_running_loop()
       self._cleanup_stale_loop_states()
       if loop in self._loop_state_by_loop:
-        return self._loop_state_by_loop[loop].batch_processor
-    except RuntimeError:
-      pass
-    return None
-
-  @property
-  def _write_client_prop(self) -> Optional["BigQueryWriteAsyncClient"]:
-    """The write client for the current event loop."""
-    try:
-      loop = asyncio.get_running_loop()
-      if loop in self._loop_state_by_loop:
-        return self._loop_state_by_loop[loop].write_client
+        return self._loop_state_by_loop[loop].writer
     except RuntimeError:
       pass
     return None
@@ -1939,8 +2572,8 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
   @property
   def _write_stream_prop(self) -> Optional[str]:
     """The write stream for the current event loop."""
-    bp = self._batch_processor_prop
-    return bp.write_stream if bp else None
+    w = self._writer_prop
+    return w.write_stream if w else None
 
   def _format_content_safely(
       self, content: Optional[types.Content]
@@ -1975,53 +2608,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     if loop in self._loop_state_by_loop:
       return self._loop_state_by_loop[loop]
 
-    # grpc.aio clients are loop-bound, so we create one per event loop.
-
-    def get_credentials():
-      creds, project_id = google.auth.default(
-          scopes=["https://www.googleapis.com/auth/cloud-platform"]
-      )
-      return creds, project_id
-
-    creds, project_id = await loop.run_in_executor(
-        self._executor, get_credentials
-    )
-    quota_project_id = getattr(creds, "quota_project_id", None)
-    options = (
-        client_options.ClientOptions(quota_project_id=quota_project_id)
-        if quota_project_id
-        else None
-    )
-    client_info = gapic_client_info.ClientInfo(
-        user_agent=f"google-adk-bq-logger/{__version__}"
-    )
-
-    write_client = BigQueryWriteAsyncClient(
-        credentials=creds,
-        client_info=client_info,
-        client_options=options,
-    )
-
-    if not self._write_stream_name:
-      self._write_stream_name = f"projects/{self.project_id}/datasets/{self.dataset_id}/tables/{self.table_id}/_default"
-
-    batch_processor = BatchProcessor(
-        write_client=write_client,
-        arrow_schema=self.arrow_schema,
-        write_stream=self._write_stream_name,
-        batch_size=self.config.batch_size,
-        flush_interval=self.config.batch_flush_interval,
-        retry_config=self.config.retry_config,
-        queue_max_size=self.config.queue_max_size,
-        shutdown_timeout=self.config.shutdown_timeout,
-    )
-    await batch_processor.start()
-
-    state = _LoopState(write_client, batch_processor)
+    state = await self.backend.create_loop_state(loop)
     self._loop_state_by_loop[loop] = state
-
-    atexit.register(self._atexit_cleanup, weakref.proxy(batch_processor))
-
+    processor = state.writer.atexit_processor()
+    if processor is not None:
+      atexit.register(self._atexit_cleanup, weakref.proxy(processor))
     return state
 
   async def flush(self) -> None:
@@ -2033,7 +2624,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       loop = asyncio.get_running_loop()
       self._cleanup_stale_loop_states()
       if loop in self._loop_state_by_loop:
-        await self._loop_state_by_loop[loop].batch_processor.flush()
+        await self._loop_state_by_loop[loop].writer.flush()
     except RuntimeError:
       # No running loop or other issue
       pass
@@ -2057,13 +2648,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     self.full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
     if not self._schema:
-      self._schema = _get_events_schema()
+      self._schema = self.backend.build_schema()
       await loop.run_in_executor(self._executor, self._ensure_schema_exists)
 
     if not self.parser:
-      self.arrow_schema = to_arrow_schema(self._schema)
-      if not self.arrow_schema:
-        raise RuntimeError("Failed to convert BigQuery schema to Arrow schema.")
+      self.arrow_schema = self.backend.maybe_build_arrow_schema(self._schema)
 
       self.offloader = None
       if self.config.gcs_bucket_name:
@@ -2085,7 +2674,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     await self._get_loop_state()
 
   @staticmethod
-  def _atexit_cleanup(batch_processor: "BatchProcessor") -> None:
+  def _atexit_cleanup(
+      batch_processor: "Union[BatchProcessor, LegacyStreamingBatchProcessor]",
+  ) -> None:
     """Clean up batch processor on script exit.
 
     Drains any remaining items from the queue and logs a warning.
@@ -2133,11 +2724,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     except cloud_exceptions.NotFound:
       logger.info("Table %s not found, creating table.", self.full_table_id)
       tbl = bigquery.Table(self.full_table_id, schema=self._schema)
-      tbl.time_partitioning = bigquery.TimePartitioning(
-          type_=bigquery.TimePartitioningType.DAY,
-          field="timestamp",
-      )
-      tbl.clustering_fields = self.config.clustering_fields
+      tbl = self.backend.prepare_table_for_create(tbl)
       tbl.labels = {_SCHEMA_VERSION_LABEL_KEY: _SCHEMA_VERSION}
       table_ready = False
       try:
@@ -2307,6 +2894,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       )
       try:
         self.client.query(sql).result()
+      except cloud_exceptions.Conflict:
+        # Another process created it concurrently — safe to ignore.
+        logger.debug(
+            "View %s already exists (concurrent create), skipping.",
+            view_name,
+        )
       except Exception as e:
         logger.error(
             "Failed to create view %s: %s",
@@ -2343,35 +2936,33 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     loop = asyncio.get_running_loop()
     try:
       # Correct Multi-Loop Shutdown:
-      # 1. Shutdown current loop's processor directly.
+      # 1. Shutdown current loop's writer directly.
       if loop in self._loop_state_by_loop:
-        await self._loop_state_by_loop[loop].batch_processor.shutdown(timeout=t)
+        await self._loop_state_by_loop[loop].writer.shutdown(timeout=t)
 
-      # 1b. Drain batch processors on other (non-current) loops.
+      # 1b. Drain writers on other (non-current) loops.
       for other_loop, state in self._loop_state_by_loop.items():
         if other_loop is loop or other_loop.is_closed():
           continue
         try:
           future = asyncio.run_coroutine_threadsafe(
-              state.batch_processor.shutdown(timeout=t),
+              state.writer.shutdown(timeout=t),
               other_loop,
           )
           future.result(timeout=t)
         except Exception:
           logger.warning(
-              "Could not drain batch processor on loop %s",
+              "Could not drain writer on loop %s",
               other_loop,
           )
 
-      # 2. Close clients for all states
+      # 2. Close writers for all states (transport cleanup
+      #    is owned by the writer).
       for state in self._loop_state_by_loop.values():
-        if state.write_client and getattr(
-            state.write_client, "transport", None
-        ):
-          try:
-            await state.write_client.transport.close()
-          except Exception:
-            pass
+        try:
+          await state.writer.close()
+        except Exception:
+          pass
 
       self._loop_state_by_loop.clear()
 
@@ -2400,6 +2991,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     state["_startup_error"] = None
     state["_is_shutting_down"] = False
     state["_init_pid"] = 0
+    state["_backend"] = None
     return state
 
   def __setstate__(self, state):
@@ -2407,6 +2999,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # Backfill keys that may be absent in pickled state from older
     # code versions so _ensure_started does not raise AttributeError.
     state.setdefault("_init_pid", 0)
+    state.setdefault("_backend", None)
     self.__dict__.update(state)
 
   def _reset_runtime_state(self) -> None:
@@ -2698,7 +3291,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     }
 
     state = await self._get_loop_state()
-    await state.batch_processor.append(row)
+    await state.writer.append(row)
 
   # --- UPDATED CALLBACKS FOR V1 PARITY ---
 

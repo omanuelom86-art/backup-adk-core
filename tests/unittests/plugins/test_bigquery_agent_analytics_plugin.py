@@ -2774,13 +2774,19 @@ class TestLoopStateValidation:
     )
 
   def _make_loop_state(self):
-    """Creates a mock _LoopState with batch_processor and write_client."""
-    state = mock.MagicMock()
-    state.batch_processor = mock.MagicMock(
+    """Creates a mock _LoopState with a writer."""
+    mock_bp = mock.MagicMock(
         spec=bigquery_agent_analytics_plugin.BatchProcessor
     )
-    state.batch_processor.flush = mock.AsyncMock()
-    state.write_client = mock.MagicMock()
+    mock_bp.flush = mock.AsyncMock()
+    mock_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    mock_writer.atexit_processor.return_value = mock_bp
+    mock_writer.write_stream = None
+    mock_writer.flush = mock.AsyncMock()
+    state = mock.MagicMock()
+    state.writer = mock_writer
     return state
 
   def test_cleanup_stale_loop_states_removes_closed_loops(self):
@@ -2837,7 +2843,7 @@ class TestLoopStateValidation:
     state = self._make_loop_state()
     plugin._loop_state_by_loop[loop] = state
 
-    assert plugin.batch_processor is state.batch_processor
+    assert plugin.batch_processor is state.writer.atexit_processor()
 
     # Clean up
     del plugin._loop_state_by_loop[loop]
@@ -4919,6 +4925,31 @@ class TestForkSafety:
     assert new_plugin._started is True
     await new_plugin.shutdown()
 
+  @pytest.mark.asyncio
+  async def test_unpickle_legacy_state_missing_backend(
+      self, mock_auth_default, mock_bq_client, mock_write_client
+  ):
+    """Unpickling state from pre-backend-refactor code should not crash."""
+    plugin = self._make_plugin()
+    state = plugin.__getstate__()
+    # Simulate legacy pickle state that lacks _backend entirely
+    del state["_backend"]
+
+    new_plugin = (
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin.__new__(
+            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+        )
+    )
+    new_plugin.__setstate__(state)
+
+    # _backend should be backfilled to None
+    assert new_plugin._backend is None
+    # Lazy property should create it on demand without error
+    assert isinstance(
+        new_plugin.backend,
+        bigquery_agent_analytics_plugin.NativeBigQueryBackend,
+    )
+
 
 class TestForkGrpcSafety:
   """Tests for gRPC fork safety enhancements."""
@@ -5174,6 +5205,23 @@ class TestAnalyticsViews:
     # = schema-creation views + explicit views
     assert mock_bq_client.query.call_count >= expected_count
     await plugin.shutdown()
+
+  def test_view_creation_ignores_conflict_error(self):
+    """409 Conflict on view creation is silently ignored (issue #4746)."""
+    plugin = self._make_plugin(create_views=True)
+    plugin.client.get_table.return_value = mock.MagicMock()
+
+    # First view raises Conflict (concurrent create), rest succeed.
+    plugin.client.query.return_value.result.side_effect = [
+        cloud_exceptions.Conflict("Already Exists"),
+    ] + [None] * (len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) - 1)
+
+    plugin._ensure_schema_exists()
+
+    # All views should have been attempted (not stopped at first).
+    assert plugin.client.query.call_count == len(
+        bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+    )
 
   def test_views_not_created_after_table_creation_failure(self):
     """View creation is skipped when create_table raises a non-Conflict error."""
@@ -6424,9 +6472,12 @@ class TestMultiLoopShutdownDrainsOtherLoops:
     mock_other_write_client = mock.MagicMock()
     mock_other_write_client.transport = mock.AsyncMock()
 
+    mock_other_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    mock_other_writer.atexit_processor.return_value = mock_other_bp
     other_state = bigquery_agent_analytics_plugin._LoopState(
-        write_client=mock_other_write_client,
-        batch_processor=mock_other_bp,
+        writer=mock_other_writer,
     )
     plugin._loop_state_by_loop[other_loop] = other_state
 
@@ -6452,3 +6503,836 @@ class TestMultiLoopShutdownDrainsOtherLoops:
       mock_rcts.assert_called()
       call_args = mock_rcts.call_args
       assert call_args[0][1] is other_loop
+
+
+# ==============================================================================
+# BigLake Iceberg Tests
+# ==============================================================================
+
+
+class TestBigLakeIceberg:
+  """Tests for BigLake Iceberg support."""
+
+  def test_biglake_storage_uri_config(self):
+    """biglake_storage_uri defaults to None."""
+    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig()
+    assert config.biglake_storage_uri is None
+
+  def test_biglake_storage_uri_config_set(self):
+    """biglake_storage_uri can be set."""
+    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+        connection_id="us.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    assert config.biglake_storage_uri == "gs://bucket/path/"
+
+  def test_is_biglake_property_true(self):
+    """is_biglake is True when biglake_storage_uri is set."""
+    with mock.patch(
+        "google.auth.default",
+        return_value=(mock.MagicMock(), PROJECT_ID),
+    ):
+      plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+          project_id=PROJECT_ID,
+          dataset_id=DATASET_ID,
+          config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+              connection_id="us.my-conn",
+              biglake_storage_uri="gs://bucket/path/",
+          ),
+      )
+      assert plugin.is_biglake is True
+
+  def test_is_biglake_property_false(self):
+    """is_biglake is False when biglake_storage_uri is None."""
+    with mock.patch(
+        "google.auth.default",
+        return_value=(mock.MagicMock(), PROJECT_ID),
+    ):
+      plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+          project_id=PROJECT_ID,
+          dataset_id=DATASET_ID,
+      )
+      assert plugin.is_biglake is False
+
+  def test_biglake_requires_connection_id(self):
+    """ValueError if biglake_storage_uri set without connection_id."""
+    with mock.patch(
+        "google.auth.default",
+        return_value=(mock.MagicMock(), PROJECT_ID),
+    ):
+      with pytest.raises(ValueError, match="connection_id is required"):
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+            project_id=PROJECT_ID,
+            dataset_id=DATASET_ID,
+            config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+                biglake_storage_uri="gs://bucket/path/",
+            ),
+        )
+
+  def test_biglake_schema_no_json_fields(self):
+    """All JSON fields become STRING when biglake=True."""
+    schema = bigquery_agent_analytics_plugin._get_events_schema(biglake=True)
+
+    def _collect_json_fields(fields, prefix=""):
+      found = []
+      for f in fields:
+        full_name = f"{prefix}{f.name}" if prefix else f.name
+        if f.field_type == "JSON":
+          found.append(full_name)
+        if f.fields:
+          found.extend(_collect_json_fields(f.fields, f"{full_name}."))
+      return found
+
+    json_fields = _collect_json_fields(schema)
+    assert (
+        json_fields == []
+    ), f"Expected no JSON fields in biglake schema, found: {json_fields}"
+
+  def test_biglake_schema_record_fields_flattened(self):
+    """RECORD fields are flattened to STRING for BigLake Iceberg."""
+    schema = bigquery_agent_analytics_plugin._get_events_schema(biglake=True)
+    # content_parts: REPEATED RECORD → NULLABLE STRING
+    content_parts = next(f for f in schema if f.name == "content_parts")
+    assert content_parts.field_type == "STRING"
+    assert content_parts.mode == "NULLABLE"
+    assert len(content_parts.fields) == 0
+
+  def test_biglake_arrow_schema_no_json_metadata(self):
+    """Arrow schema from biglake has no google:sqlType:json metadata."""
+    schema = bigquery_agent_analytics_plugin._get_events_schema(biglake=True)
+    arrow_schema = bigquery_agent_analytics_plugin.to_arrow_schema(schema)
+    assert arrow_schema is not None
+
+    def _check_no_json_metadata(arrow_fields):
+      for field in arrow_fields:
+        if field.metadata:
+          assert (
+              b"google:sqlType:json" not in field.metadata.values()
+          ), f"Field {field.name} has JSON metadata"
+        if isinstance(field.type, pa.StructType):
+          _check_no_json_metadata(
+              [field.type.field(i) for i in range(field.type.num_fields)]
+          )
+        elif isinstance(field.type, pa.ListType):
+          val_type = field.type.value_type
+          if isinstance(val_type, pa.StructType):
+            _check_no_json_metadata(
+                [val_type.field(i) for i in range(val_type.num_fields)]
+            )
+
+    _check_no_json_metadata(arrow_schema)
+
+  def test_biglake_table_creation_sets_configuration(self):
+    """create_table receives BigLakeConfiguration when biglake enabled."""
+    with mock.patch(
+        "google.auth.default",
+        return_value=(mock.MagicMock(), PROJECT_ID),
+    ):
+      plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+          project_id=PROJECT_ID,
+          dataset_id=DATASET_ID,
+          config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+              connection_id="us.my-conn",
+              biglake_storage_uri="gs://bucket/path/",
+              create_views=False,
+          ),
+      )
+      mock_client = mock.MagicMock()
+      mock_client.get_table.side_effect = cloud_exceptions.NotFound("nope")
+      plugin.client = mock_client
+      plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+      plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+          biglake=True
+      )
+
+      plugin._ensure_schema_exists()
+
+      mock_client.create_table.assert_called_once()
+      tbl = mock_client.create_table.call_args[0][0]
+      cfg = tbl.biglake_configuration
+      assert cfg is not None
+      # connection_id should be normalized to full resource path
+      assert cfg.connection_id == (
+          f"projects/{PROJECT_ID}/locations/us/connections/my-conn"
+      )
+      assert cfg.storage_uri == "gs://bucket/path/"
+      assert cfg.file_format == "PARQUET"
+      assert cfg.table_format == "ICEBERG"
+
+  def test_biglake_table_creation_skips_time_partitioning(self):
+    """BigLake tables skip time partitioning by default."""
+    with mock.patch(
+        "google.auth.default",
+        return_value=(mock.MagicMock(), PROJECT_ID),
+    ):
+      plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+          project_id=PROJECT_ID,
+          dataset_id=DATASET_ID,
+          config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+              connection_id="us.my-conn",
+              biglake_storage_uri="gs://bucket/path/",
+              create_views=False,
+          ),
+      )
+      mock_client = mock.MagicMock()
+      mock_client.get_table.side_effect = cloud_exceptions.NotFound("nope")
+      plugin.client = mock_client
+      plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+      plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+          biglake=True
+      )
+
+      plugin._ensure_schema_exists()
+
+      tbl = mock_client.create_table.call_args[0][0]
+      assert tbl.time_partitioning is None
+
+  def test_biglake_table_creation_with_time_partitioning_opt_in(self):
+    """BigLake tables get time partitioning when opted in."""
+    with mock.patch(
+        "google.auth.default",
+        return_value=(mock.MagicMock(), PROJECT_ID),
+    ):
+      plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+          project_id=PROJECT_ID,
+          dataset_id=DATASET_ID,
+          config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+              connection_id="us.my-conn",
+              biglake_storage_uri="gs://bucket/path/",
+              biglake_time_partitioning=True,
+              create_views=False,
+          ),
+      )
+      mock_client = mock.MagicMock()
+      mock_client.get_table.side_effect = cloud_exceptions.NotFound("nope")
+      plugin.client = mock_client
+      plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+      plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+          biglake=True
+      )
+
+      plugin._ensure_schema_exists()
+
+      tbl = mock_client.create_table.call_args[0][0]
+      assert tbl.time_partitioning is not None
+
+  def test_normalize_connection_id_short_format(self):
+    """Short location.name format is expanded to full resource path."""
+    result = bigquery_agent_analytics_plugin._normalize_biglake_connection_id(
+        "us.my-conn", "my-project"
+    )
+    assert result == "projects/my-project/locations/us/connections/my-conn"
+
+  def test_normalize_connection_id_three_part_format(self):
+    """project.location.connection is expanded correctly."""
+    result = bigquery_agent_analytics_plugin._normalize_biglake_connection_id(
+        "myproj.us.my-conn", "fallback-project"
+    )
+    assert result == "projects/myproj/locations/us/connections/my-conn"
+
+  def test_normalize_connection_id_full_format(self):
+    """Full resource path is returned as-is."""
+    full = "projects/p/locations/us/connections/c"
+    result = bigquery_agent_analytics_plugin._normalize_biglake_connection_id(
+        full, "ignored-project"
+    )
+    assert result == full
+
+  def test_normalize_connection_id_invalid_format(self):
+    """Invalid format raises ValueError."""
+    with pytest.raises(ValueError, match="Unrecognized connection_id"):
+      bigquery_agent_analytics_plugin._normalize_biglake_connection_id(
+          "just-a-name", "my-project"
+      )
+
+  def test_non_biglake_schema_unchanged(self):
+    """JSON fields are preserved when biglake=False."""
+    schema = bigquery_agent_analytics_plugin._get_events_schema(biglake=False)
+    json_field_names = {"content", "attributes", "latency_ms"}
+    top_level = {f.name for f in schema if f.field_type == "JSON"}
+    assert json_field_names.issubset(top_level)
+
+  def test_replace_json_with_string_helper(self):
+    """Unit test the _replace_json_with_string helper."""
+    fields = [
+        bigquery.SchemaField("a", "JSON", mode="NULLABLE"),
+        bigquery.SchemaField("b", "STRING", mode="REQUIRED"),
+        bigquery.SchemaField(
+            "c",
+            "RECORD",
+            mode="NULLABLE",
+            fields=[
+                bigquery.SchemaField("d", "JSON", mode="NULLABLE"),
+                bigquery.SchemaField("e", "INTEGER", mode="NULLABLE"),
+            ],
+        ),
+        bigquery.SchemaField(
+            "r",
+            "RECORD",
+            mode="REPEATED",
+            fields=[
+                bigquery.SchemaField("x", "STRING", mode="NULLABLE"),
+            ],
+        ),
+    ]
+    result = bigquery_agent_analytics_plugin._replace_json_with_string(fields)
+    # JSON → STRING
+    assert result[0].field_type == "STRING"
+    assert result[0].name == "a"
+    # STRING unchanged
+    assert result[1].field_type == "STRING"
+    assert result[1].name == "b"
+    # RECORD → STRING (flattened)
+    assert result[2].field_type == "STRING"
+    assert result[2].name == "c"
+    assert len(result[2].fields) == 0
+    # REPEATED RECORD → NULLABLE STRING
+    assert result[3].field_type == "STRING"
+    assert result[3].name == "r"
+    assert result[3].mode == "NULLABLE"
+
+  def test_biglake_uses_legacy_streaming_processor(self):
+    """BigLake Iceberg uses LegacyStreamingBatchProcessor."""
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            connection_id="us-central1.my-conn",
+            biglake_storage_uri="gs://bucket/path/",
+        ),
+    )
+
+    mock_client = mock.MagicMock(spec=bigquery.Client)
+    mock_client.get_table.side_effect = cloud_exceptions.NotFound("not found")
+    mock_client.create_table.return_value = None
+    plugin.client = mock_client
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.agent_events"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+        biglake=True
+    )
+    plugin._started = True
+    plugin.parser = mock.MagicMock()
+
+    async def run():
+      if plugin._executor is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        plugin._executor = ThreadPoolExecutor(max_workers=1)
+      state = await plugin._get_loop_state()
+      assert isinstance(
+          state.writer,
+          bigquery_agent_analytics_plugin.LegacyStreamingWriter,
+      )
+      assert isinstance(
+          state.writer.atexit_processor(),
+          bigquery_agent_analytics_plugin.LegacyStreamingBatchProcessor,
+      )
+      await state.writer.shutdown(timeout=5.0)
+
+    asyncio.run(run())
+
+  def test_non_biglake_uses_storage_write_api_processor(self):
+    """Non-BigLake tables use the standard BatchProcessor."""
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+    )
+    assert not plugin.is_biglake
+
+  @pytest.mark.asyncio
+  async def test_legacy_processor_prepare_rows_json(self):
+    """LegacyStreamingBatchProcessor serializes non-scalar values."""
+    from datetime import datetime
+    from datetime import timezone
+
+    rows = [
+        {
+            "timestamp": datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+            "event_type": "TEST",
+            "content": '{"key": "value"}',
+            "latency_ms": {"total_ms": 123},
+            "content_parts": [{"text": "hello", "idx": 0}],
+            "count": 42,
+            "empty_list": [],
+            "none_val": None,
+        },
+    ]
+    prepared = bigquery_agent_analytics_plugin.LegacyStreamingBatchProcessor._prepare_rows_json(
+        rows
+    )
+    assert len(prepared) == 1
+    row = prepared[0]
+    assert row["timestamp"] == "2026-01-01T12:00:00+00:00"
+    assert row["event_type"] == "TEST"
+    # Already a string — stays as-is
+    assert row["content"] == '{"key": "value"}'
+    # Dict → JSON string
+    assert row["latency_ms"] == '{"total_ms": 123}'
+    # List of dicts → JSON string
+    assert row["content_parts"] == '[{"text": "hello", "idx": 0}]'
+    # Scalars unchanged
+    assert row["count"] == 42
+    # Empty list → JSON string "[]"
+    assert row["empty_list"] == "[]"
+    # None stays None
+    assert row["none_val"] is None
+
+  @pytest.mark.asyncio
+  async def test_legacy_processor_write_calls_insert_rows_json(self):
+    """LegacyStreamingBatchProcessor calls insert_rows_json."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    mock_client = mock.MagicMock(spec=bigquery.Client)
+    mock_client.insert_rows_json.return_value = []
+
+    processor = bigquery_agent_analytics_plugin.LegacyStreamingBatchProcessor(
+        bq_client=mock_client,
+        full_table_id="proj.ds.tbl",
+        batch_size=10,
+        flush_interval=1.0,
+        retry_config=bigquery_agent_analytics_plugin.RetryConfig(),
+        queue_max_size=100,
+        shutdown_timeout=5.0,
+        executor=ThreadPoolExecutor(max_workers=1),
+    )
+    rows = [{"event_type": "TEST", "content": "hello"}]
+    await processor._write_rows_with_retry(rows)
+    mock_client.insert_rows_json.assert_called_once()
+    call_args = mock_client.insert_rows_json.call_args
+    assert call_args[0][0] == "proj.ds.tbl"
+
+  def test_biglake_lazy_setup_skips_arrow_schema(self):
+    """BigLake lazy setup does not create Arrow schema."""
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            connection_id="us-central1.my-conn",
+            biglake_storage_uri="gs://bucket/path/",
+        ),
+    )
+
+    mock_client = mock.MagicMock(spec=bigquery.Client)
+    mock_client.get_table.side_effect = cloud_exceptions.NotFound("not found")
+    mock_client.create_table.return_value = None
+    plugin.client = mock_client
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.agent_events"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+        biglake=True
+    )
+    plugin._started = True
+    plugin.parser = mock.MagicMock()
+
+    async def run():
+      from concurrent.futures import ThreadPoolExecutor
+
+      if plugin._executor is None:
+        plugin._executor = ThreadPoolExecutor(max_workers=1)
+      state = await plugin._get_loop_state()
+      # Arrow schema should not have been created for BigLake
+      assert plugin.arrow_schema is None
+      await state.writer.shutdown(timeout=5.0)
+
+    asyncio.run(run())
+
+
+class TestAnalyticsTableBackend:
+  """Tests for the AnalyticsTableBackend abstraction."""
+
+  def _make_plugin(self, **config_kwargs):
+    return bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            **config_kwargs
+        ),
+    )
+
+  def test_make_backend_native(self):
+    """No biglake_storage_uri produces NativeBigQueryBackend."""
+    plugin = self._make_plugin()
+    backend = plugin._make_backend()
+    assert isinstance(
+        backend,
+        bigquery_agent_analytics_plugin.NativeBigQueryBackend,
+    )
+
+  def test_make_backend_biglake(self):
+    """biglake_storage_uri produces BigLakeIcebergBackend."""
+    plugin = self._make_plugin(
+        connection_id="us.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    backend = plugin._make_backend()
+    assert isinstance(
+        backend,
+        bigquery_agent_analytics_plugin.BigLakeIcebergBackend,
+    )
+
+  def test_native_backend_builds_native_schema(self):
+    """Native backend schema contains JSON fields."""
+    plugin = self._make_plugin()
+    schema = plugin.backend.build_schema()
+    json_names = {f.name for f in schema if f.field_type == "JSON"}
+    assert "content" in json_names
+
+  def test_biglake_backend_builds_biglake_schema(self):
+    """BigLake backend schema has no JSON fields."""
+    plugin = self._make_plugin(
+        connection_id="us.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    schema = plugin.backend.build_schema()
+    json_names = {f.name for f in schema if f.field_type == "JSON"}
+    assert json_names == set()
+
+  def test_native_backend_builds_arrow_schema(self):
+    """Native backend returns a non-None Arrow schema."""
+    plugin = self._make_plugin()
+    schema = plugin.backend.build_schema()
+    arrow = plugin.backend.maybe_build_arrow_schema(schema)
+    assert arrow is not None
+    assert isinstance(arrow, pa.Schema)
+
+  def test_biglake_backend_skips_arrow_schema(self):
+    """BigLake backend returns None for Arrow schema."""
+    plugin = self._make_plugin(
+        connection_id="us.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    schema = plugin.backend.build_schema()
+    arrow = plugin.backend.maybe_build_arrow_schema(schema)
+    assert arrow is None
+
+  def test_native_backend_prepares_table(self):
+    """Native backend sets time_partitioning, no BigLakeConfiguration."""
+    plugin = self._make_plugin()
+    tbl = bigquery.Table(f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}", schema=[])
+    tbl = plugin.backend.prepare_table_for_create(tbl)
+    assert tbl.time_partitioning is not None
+    assert tbl.time_partitioning.field == "timestamp"
+    assert tbl.clustering_fields == ["event_type", "agent", "user_id"]
+    assert not hasattr(tbl, "biglake_configuration") or (
+        tbl.biglake_configuration is None
+    )
+
+  def test_biglake_backend_prepares_table(self):
+    """BigLake backend sets BigLakeConfiguration, connection normalized."""
+    plugin = self._make_plugin(
+        connection_id="us.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    tbl = bigquery.Table(f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}", schema=[])
+    tbl = plugin.backend.prepare_table_for_create(tbl)
+    cfg = tbl.biglake_configuration
+    assert cfg is not None
+    assert cfg.connection_id == (
+        f"projects/{PROJECT_ID}/locations/us/connections/my-conn"
+    )
+    assert cfg.storage_uri == "gs://bucket/path/"
+    assert cfg.file_format == "PARQUET"
+    assert cfg.table_format == "ICEBERG"
+    # Default: no time partitioning for BigLake
+    assert tbl.time_partitioning is None
+    assert tbl.clustering_fields == ["event_type", "agent", "user_id"]
+
+
+class TestEventWriterPhase2:
+  """Tests for the EventWriter abstraction (phase 2)."""
+
+  def _make_plugin(self, **config_kwargs):
+    return bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            **config_kwargs
+        ),
+    )
+
+  def test_native_backend_returns_storage_write_api_writer(self):
+    """Native backend creates a StorageWriteApiWriter."""
+    plugin = self._make_plugin()
+    mock_client = mock.MagicMock(spec=bigquery.Client)
+    mock_client.get_table.side_effect = cloud_exceptions.NotFound("nf")
+    mock_client.create_table.return_value = None
+    plugin.client = mock_client
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+        biglake=False
+    )
+    plugin.arrow_schema = bigquery_agent_analytics_plugin.to_arrow_schema(
+        plugin._schema
+    )
+    plugin._started = True
+    plugin.parser = mock.MagicMock()
+
+    async def run():
+      from concurrent.futures import ThreadPoolExecutor
+
+      if plugin._executor is None:
+        plugin._executor = ThreadPoolExecutor(max_workers=1)
+
+      with mock.patch.object(
+          google.auth,
+          "default",
+          return_value=(mock.MagicMock(), PROJECT_ID),
+      ):
+        with mock.patch.object(
+            bigquery_agent_analytics_plugin,
+            "BigQueryWriteAsyncClient",
+            autospec=True,
+        ):
+          state = await plugin._get_loop_state()
+          assert isinstance(
+              state.writer,
+              bigquery_agent_analytics_plugin.StorageWriteApiWriter,
+          )
+          await state.writer.shutdown(timeout=5.0)
+
+    asyncio.run(run())
+
+  def test_biglake_backend_returns_legacy_streaming_writer(self):
+    """BigLake backend creates a LegacyStreamingWriter."""
+    plugin = self._make_plugin(
+        connection_id="us-central1.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    mock_client = mock.MagicMock(spec=bigquery.Client)
+    mock_client.get_table.side_effect = cloud_exceptions.NotFound("nf")
+    mock_client.create_table.return_value = None
+    plugin.client = mock_client
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+        biglake=True
+    )
+    plugin._started = True
+    plugin.parser = mock.MagicMock()
+
+    async def run():
+      from concurrent.futures import ThreadPoolExecutor
+
+      if plugin._executor is None:
+        plugin._executor = ThreadPoolExecutor(max_workers=1)
+      state = await plugin._get_loop_state()
+      assert isinstance(
+          state.writer,
+          bigquery_agent_analytics_plugin.LegacyStreamingWriter,
+      )
+      await state.writer.shutdown(timeout=5.0)
+
+    asyncio.run(run())
+
+  @pytest.mark.asyncio
+  async def test_plugin_flush_uses_writer_interface(self):
+    """plugin.flush() delegates to writer.flush()."""
+    plugin = self._make_plugin()
+    mock_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    loop = asyncio.get_running_loop()
+    plugin._loop_state_by_loop[loop] = (
+        bigquery_agent_analytics_plugin._LoopState(writer=mock_writer)
+    )
+
+    await plugin.flush()
+
+    mock_writer.flush.assert_awaited_once()
+    del plugin._loop_state_by_loop[loop]
+
+  @pytest.mark.asyncio
+  async def test_plugin_shutdown_uses_writer_for_native(self):
+    """shutdown() calls writer.shutdown() and writer.close()."""
+    plugin = self._make_plugin()
+    mock_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    loop = asyncio.get_running_loop()
+    plugin._loop_state_by_loop[loop] = (
+        bigquery_agent_analytics_plugin._LoopState(writer=mock_writer)
+    )
+
+    await plugin.shutdown()
+
+    mock_writer.shutdown.assert_awaited_once()
+    mock_writer.close.assert_awaited_once()
+
+  @pytest.mark.asyncio
+  async def test_plugin_shutdown_uses_writer_for_biglake(self):
+    """shutdown() calls writer.shutdown() and writer.close() for BigLake."""
+    plugin = self._make_plugin(
+        connection_id="us.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    mock_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    loop = asyncio.get_running_loop()
+    plugin._loop_state_by_loop[loop] = (
+        bigquery_agent_analytics_plugin._LoopState(writer=mock_writer)
+    )
+
+    await plugin.shutdown()
+
+    mock_writer.shutdown.assert_awaited_once()
+    mock_writer.close.assert_awaited_once()
+
+  @pytest.mark.asyncio
+  async def test_storage_write_api_writer_closes_transport(self):
+    """StorageWriteApiWriter.close() closes the gRPC transport."""
+    mock_wc = mock.MagicMock()
+    mock_wc.transport = mock.AsyncMock()
+    mock_bp = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.BatchProcessor
+    )
+
+    writer = bigquery_agent_analytics_plugin.StorageWriteApiWriter(
+        mock_wc, mock_bp
+    )
+    await writer.close()
+
+    mock_bp.close.assert_awaited_once()
+    mock_wc.transport.close.assert_awaited_once()
+
+  @pytest.mark.asyncio
+  async def test_storage_writer_close_cleans_transport_on_bp_failure(self):
+    """Transport is closed even if batch_processor.close() raises."""
+    mock_wc = mock.MagicMock()
+    mock_wc.transport = mock.AsyncMock()
+    mock_bp = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.BatchProcessor
+    )
+    mock_bp.close.side_effect = RuntimeError("bp close failed")
+
+    writer = bigquery_agent_analytics_plugin.StorageWriteApiWriter(
+        mock_wc, mock_bp
+    )
+    with pytest.raises(RuntimeError, match="bp close failed"):
+      await writer.close()
+
+    mock_wc.transport.close.assert_awaited_once()
+
+  @pytest.mark.asyncio
+  async def test_legacy_streaming_writer_close_no_write_client(self):
+    """LegacyStreamingWriter.close() works without a write client."""
+    mock_bp = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.LegacyStreamingBatchProcessor
+    )
+
+    writer = bigquery_agent_analytics_plugin.LegacyStreamingWriter(mock_bp)
+    await writer.close()
+
+    mock_bp.close.assert_awaited_once()
+
+  def test_atexit_registration_uses_writer_processor(self):
+    """atexit registers the processor from writer.atexit_processor()."""
+    plugin = self._make_plugin(
+        connection_id="us-central1.my-conn",
+        biglake_storage_uri="gs://bucket/path/",
+    )
+    mock_client = mock.MagicMock(spec=bigquery.Client)
+    mock_client.get_table.side_effect = cloud_exceptions.NotFound("nf")
+    mock_client.create_table.return_value = None
+    plugin.client = mock_client
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema(
+        biglake=True
+    )
+    plugin._started = True
+    plugin.parser = mock.MagicMock()
+
+    async def run():
+      from concurrent.futures import ThreadPoolExecutor
+
+      if plugin._executor is None:
+        plugin._executor = ThreadPoolExecutor(max_workers=1)
+      with mock.patch("atexit.register") as mock_atexit:
+        state = await plugin._get_loop_state()
+        mock_atexit.assert_called_once()
+        # The second arg should be a weakref proxy to the processor
+        call_args = mock_atexit.call_args
+        assert call_args[0][0] is plugin._atexit_cleanup
+        await state.writer.shutdown(timeout=5.0)
+
+    asyncio.run(run())
+
+  @pytest.mark.asyncio
+  async def test_multi_loop_shutdown_uses_writer_shutdown(self):
+    """Shutdown drains writers on foreign loops via writer.shutdown()."""
+    plugin = self._make_plugin()
+    # Set up current loop state
+    mock_current_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    loop = asyncio.get_running_loop()
+    plugin._loop_state_by_loop[loop] = (
+        bigquery_agent_analytics_plugin._LoopState(writer=mock_current_writer)
+    )
+
+    # Set up other loop state
+    other_loop = mock.MagicMock(spec=asyncio.AbstractEventLoop)
+    other_loop.is_closed.return_value = False
+    mock_other_writer = mock.AsyncMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    plugin._loop_state_by_loop[other_loop] = (
+        bigquery_agent_analytics_plugin._LoopState(writer=mock_other_writer)
+    )
+
+    mock_future = mock.MagicMock()
+    mock_future.result.return_value = None
+
+    def _fake_rcts(coro, loop):
+      coro.close()
+      return mock_future
+
+    with mock.patch.object(
+        asyncio,
+        "run_coroutine_threadsafe",
+        side_effect=_fake_rcts,
+    ) as mock_rcts:
+      await plugin.shutdown()
+
+    mock_current_writer.shutdown.assert_awaited_once()
+    mock_rcts.assert_called()
+    assert mock_rcts.call_args[0][1] is other_loop
+
+  @pytest.mark.asyncio
+  async def test_write_stream_property_preserved_via_writer(self):
+    """write_stream compatibility property routes through writer."""
+    plugin = self._make_plugin()
+    mock_writer = mock.MagicMock(
+        spec=bigquery_agent_analytics_plugin.EventWriter
+    )
+    mock_writer.write_stream = "projects/p/datasets/d/tables/t/_default"
+    loop = asyncio.get_running_loop()
+    plugin._loop_state_by_loop[loop] = (
+        bigquery_agent_analytics_plugin._LoopState(writer=mock_writer)
+    )
+
+    assert plugin.write_stream == "projects/p/datasets/d/tables/t/_default"
+    del plugin._loop_state_by_loop[loop]
+
+  @pytest.mark.asyncio
+  async def test_unpickle_legacy_state_missing_writer_fields(
+      self,
+  ):
+    """Unpickling pre-phase-2 state without writer fields works."""
+    plugin = self._make_plugin()
+    state = plugin.__getstate__()
+    # _loop_state_by_loop is {} after getstate, so no writer
+    # fields need backfill there. Verify that works correctly.
+
+    new_plugin = (
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin.__new__(
+            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+        )
+    )
+    new_plugin.__setstate__(state)
+
+    assert new_plugin._backend is None
+    assert new_plugin._loop_state_by_loop == {}
+    # Lazy backend property should still work
+    assert isinstance(
+        new_plugin.backend,
+        bigquery_agent_analytics_plugin.NativeBigQueryBackend,
+    )
