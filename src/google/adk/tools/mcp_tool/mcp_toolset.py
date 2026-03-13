@@ -18,6 +18,7 @@ import asyncio
 import base64
 import logging
 import sys
+import time
 from typing import Any
 from typing import Awaitable
 from typing import Callable
@@ -114,6 +115,8 @@ class McpToolset(BaseToolset):
           Union[ProgressFnT, ProgressCallbackFactory]
       ] = None,
       use_mcp_resources: Optional[bool] = False,
+      cache: bool = False,
+      cache_ttl_seconds: Optional[int] = None,      
   ):
     """Initializes the McpToolset.
 
@@ -150,6 +153,10 @@ class McpToolset(BaseToolset):
       use_mcp_resources: Whether the agent should have access to MCP resources.
         This will add a `load_mcp_resource` tool to the toolset and include
         available resources in the agent context. Defaults to False.
+      cache: If True, the toolset will cache the response from the
+        first `list_tools` call and reuse it for subsequent calls.
+      cache_ttl_seconds: If set, the in-memory cache will expire
+        after this many seconds.
     """
 
     super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
@@ -170,6 +177,11 @@ class McpToolset(BaseToolset):
     self._auth_scheme = auth_scheme
     self._auth_credential = auth_credential
     self._require_confirmation = require_confirmation
+    self._cache = cache
+    self._cache_ttl_seconds = cache_ttl_seconds
+    self._cached_tool_response: Optional[ListToolsResult] = None
+    self._cache_creation_time: Optional[float] = None
+    self._cache_lock = asyncio.Lock()
     # Store auth config as instance variable so ADK can populate
     # exchanged_auth_credential in-place before calling get_tools()
     self._auth_config: Optional[AuthConfig] = (
@@ -300,13 +312,40 @@ class McpToolset(BaseToolset):
     Returns:
         List[BaseTool]: A list of tools available under the specified context.
     """
-    # Fetch available tools from the MCP server
-    tools_response: ListToolsResult = await self._execute_with_session(
-        lambda session: session.list_tools(),
-        "Failed to get tools from MCP server",
-        readonly_context,
-    )
 
+    def _is_cache_valid() -> bool:
+      if not self._cache or not self._cached_tool_response:
+        return False
+
+      if self._cache_ttl_seconds is None:
+        return True  # No TTL set, consider cache always valid
+
+      if self._cache_creation_time is None:
+        # This should not happen in a well-initialized system
+        return False
+
+      elapsed = time.monotonic() - self._cache_creation_time
+      return elapsed <= self._cache_ttl_seconds
+
+    # First check without a lock for performance.
+    if _is_cache_valid():
+      tools_response = self._cached_tool_response
+    else:
+      # If cache is invalid, acquire lock to prevent stampede.
+      async with self._cache_lock:
+        # Double-check if cache was populated while waiting for the lock.
+        if _is_cache_valid():
+          tools_response = self._cached_tool_response
+        else:          
+          fetched_tools: ListToolsResult = await self._execute_with_session(
+              lambda session: session.list_tools(),
+              "Failed to get tools from MCP server",
+              readonly_context,
+          )
+          if self._cache:
+            self._cached_tool_response = fetched_tools
+            self._cache_creation_time = time.monotonic()
+          tools_response = fetched_tools    
     # Apply filtering based on context and tool_filter
     tools = []
     for tool in tools_response.tools:
@@ -431,6 +470,7 @@ class McpToolset(BaseToolset):
         auth_credential=mcp_toolset_config.auth_credential,
         use_mcp_resources=mcp_toolset_config.use_mcp_resources,
     )
+    
 
 
 class MCPToolset(McpToolset):
