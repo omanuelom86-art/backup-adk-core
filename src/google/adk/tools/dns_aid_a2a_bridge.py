@@ -9,8 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from dns_aid.core.models import AgentRecord, Protocol
 
-async def a2a_agent_from_record(agent_record: Any) -> dict[str, Any]:
+# Well-known path for A2A agent cards per the A2A specification.
+A2A_AGENT_CARD_PATH = "/.well-known/agent-card.json"
+
+
+async def a2a_agent_from_record(agent_record: AgentRecord) -> dict[str, Any]:
     """Convert a DNS-AID AgentRecord with A2A protocol to an ADK-compatible reference.
 
     Args:
@@ -22,8 +27,6 @@ async def a2a_agent_from_record(agent_record: Any) -> dict[str, Any]:
     Raises:
         ValueError: If the agent record is not using A2A protocol.
     """
-    from dns_aid.core.models import Protocol
-
     if agent_record.protocol != Protocol.A2A:
         raise ValueError(
             f"Agent {agent_record.name} uses protocol {agent_record.protocol}, not A2A"
@@ -36,5 +39,5 @@ async def a2a_agent_from_record(agent_record: Any) -> dict[str, Any]:
         "capabilities": agent_record.capabilities or [],
         "description": agent_record.description,
         "protocol": "a2a",
-        "a2a_card_url": f"{base_url}/.well-known/agent-card.json",
+        "a2a_card_url": f"{base_url}{A2A_AGENT_CARD_PATH}",
     }

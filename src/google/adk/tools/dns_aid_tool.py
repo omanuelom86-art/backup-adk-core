@@ -117,7 +117,7 @@ async def unpublish_agent(
     )
 
 
-def get_dns_aid_tools(backend_name: Optional[str] = None) -> list:
+def get_dns_aid_tools(backend_name: Optional[str] = None) -> list["FunctionTool"]:
     """Return DNS-AID tools wrapped as Google ADK FunctionTool objects.
 
     Args:
@@ -127,12 +127,43 @@ def get_dns_aid_tools(backend_name: Optional[str] = None) -> list:
 
     tools = [FunctionTool(discover_agents)]
     if backend_name:
-        # Create closures that bind the backend_name
-        async def _publish(**kwargs):  # type: ignore[no-untyped-def]
-            return await publish_agent(backend_name=backend_name, **kwargs)
+        # Create closures that bind the backend_name with explicit signatures
+        # so FunctionTool can introspect parameters for the LLM tool schema.
+        async def _publish(
+            agent_name: str,
+            domain: str,
+            protocol: str = "mcp",
+            endpoint: str = "",
+            port: int = 443,
+            capabilities: Optional[list[str]] = None,
+            version: str = "1.0.0",
+            description: Optional[str] = None,
+            ttl: int = 3600,
+        ) -> str:
+            return await publish_agent(
+                backend_name=backend_name,
+                agent_name=agent_name,
+                domain=domain,
+                protocol=protocol,
+                endpoint=endpoint,
+                port=port,
+                capabilities=capabilities,
+                version=version,
+                description=description,
+                ttl=ttl,
+            )
 
-        async def _unpublish(**kwargs):  # type: ignore[no-untyped-def]
-            return await unpublish_agent(backend_name=backend_name, **kwargs)
+        async def _unpublish(
+            agent_name: str,
+            domain: str,
+            protocol: str = "mcp",
+        ) -> str:
+            return await unpublish_agent(
+                backend_name=backend_name,
+                agent_name=agent_name,
+                domain=domain,
+                protocol=protocol,
+            )
 
         _publish.__name__ = "publish_agent"
         _publish.__doc__ = publish_agent.__doc__
