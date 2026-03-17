@@ -1131,6 +1131,21 @@ class BaseLlmFlow(ABC):
         # Calls the LLM.
         llm = self.__get_llm(invocation_context)
 
+        async def _apply_after_model_callback(
+            response: LlmResponse,
+        ) -> LlmResponse:
+          """Applies after_model_callback within the call_llm span context.
+
+          Re-activates the call_llm span so after_model_callback sees the
+          same span_id as before_model_callback (issue #4851).
+          """
+          with trace.use_span(span):
+            if altered := await self._handle_after_model_callback(
+                invocation_context, response, model_response_event
+            ):
+              return altered
+          return response
+
         if invocation_context.run_config.support_cfc:
           invocation_context.live_request_queue = LiveRequestQueue()
           responses_generator = self.run_live(invocation_context)
@@ -1143,14 +1158,7 @@ class BaseLlmFlow(ABC):
               )
           ) as agen:
             async for llm_response in agen:
-              # Runs after_model_callback if it exists.
-              # Re-activate the call_llm span so after_model_callback sees
-              # the same span_id as before_model_callback (issue #4851).
-              with trace.use_span(span):
-                if altered_llm_response := await self._handle_after_model_callback(
-                    invocation_context, llm_response, model_response_event
-                ):
-                  llm_response = altered_llm_response
+              llm_response = await _apply_after_model_callback(llm_response)
               # only yield partial response in SSE streaming mode
               if (
                   invocation_context.run_config.streaming_mode
@@ -1186,14 +1194,7 @@ class BaseLlmFlow(ABC):
                   llm_response,
                   span,
               )
-              # Runs after_model_callback if it exists.
-              # Re-activate the call_llm span so after_model_callback sees
-              # the same span_id as before_model_callback (issue #4851).
-              with trace.use_span(span):
-                if altered_llm_response := await self._handle_after_model_callback(
-                    invocation_context, llm_response, model_response_event
-                ):
-                  llm_response = altered_llm_response
+              llm_response = await _apply_after_model_callback(llm_response)
 
               yield llm_response
 
