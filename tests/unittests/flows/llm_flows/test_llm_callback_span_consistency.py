@@ -112,25 +112,27 @@ async def test_before_and_after_model_callbacks_share_span_id():
       model=mock_model,
   )
 
-  with mock.patch.object(base_llm_flow, 'tracer', real_tracer), \
-       mock.patch.object(adk_tracing, 'tracer', real_tracer):
+  with (
+      mock.patch.object(base_llm_flow, 'tracer', real_tracer),
+      mock.patch.object(adk_tracing, 'tracer', real_tracer),
+  ):
     runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
     events = await runner.run_async_with_new_session('test')
 
   # Both callbacks should have captured a span ID
-  assert plugin.before_model_span_id is not None, (
-      'before_model_callback did not capture a span ID'
-  )
-  assert plugin.after_model_span_id is not None, (
-      'after_model_callback did not capture a span ID'
-  )
+  assert (
+      plugin.before_model_span_id is not None
+  ), 'before_model_callback did not capture a span ID'
+  assert (
+      plugin.after_model_span_id is not None
+  ), 'after_model_callback did not capture a span ID'
 
   # The span IDs must match — this is the core assertion for issue #4851
   assert plugin.before_model_span_id == plugin.after_model_span_id, (
-      f'Span ID mismatch: before_model_callback span_id='
+      'Span ID mismatch: before_model_callback span_id='
       f'{plugin.before_model_span_id:#018x}, '
       f'after_model_callback span_id={plugin.after_model_span_id:#018x}. '
-      f'Both callbacks must run inside the same call_llm span.'
+      'Both callbacks must run inside the same call_llm span.'
   )
 
 
@@ -152,26 +154,28 @@ async def test_before_and_on_error_model_callbacks_share_span_id():
       model=mock_model,
   )
 
-  with mock.patch.object(base_llm_flow, 'tracer', real_tracer), \
-       mock.patch.object(adk_tracing, 'tracer', real_tracer):
+  with (
+      mock.patch.object(base_llm_flow, 'tracer', real_tracer),
+      mock.patch.object(adk_tracing, 'tracer', real_tracer),
+  ):
     runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
     events = await runner.run_async_with_new_session('test')
 
   # Both callbacks should have captured a span ID
-  assert plugin.before_model_span_id is not None, (
-      'before_model_callback did not capture a span ID'
-  )
-  assert plugin.on_model_error_span_id is not None, (
-      'on_model_error_callback did not capture a span ID'
-  )
+  assert (
+      plugin.before_model_span_id is not None
+  ), 'before_model_callback did not capture a span ID'
+  assert (
+      plugin.on_model_error_span_id is not None
+  ), 'on_model_error_callback did not capture a span ID'
 
   # The span IDs must match
   assert plugin.before_model_span_id == plugin.on_model_error_span_id, (
-      f'Span ID mismatch: before_model_callback span_id='
+      'Span ID mismatch: before_model_callback span_id='
       f'{plugin.before_model_span_id:#018x}, '
-      f'on_model_error_callback span_id='
+      'on_model_error_callback span_id='
       f'{plugin.on_model_error_span_id:#018x}. '
-      f'Both callbacks must run inside the same call_llm span.'
+      'Both callbacks must run inside the same call_llm span.'
   )
 
 
@@ -210,8 +214,10 @@ async def test_before_model_callback_short_circuit_has_span():
       model=mock_model,
   )
 
-  with mock.patch.object(base_llm_flow, 'tracer', real_tracer), \
-       mock.patch.object(adk_tracing, 'tracer', real_tracer):
+  with (
+      mock.patch.object(base_llm_flow, 'tracer', real_tracer),
+      mock.patch.object(adk_tracing, 'tracer', real_tracer),
+  ):
     runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
     events = await runner.run_async_with_new_session('test')
 

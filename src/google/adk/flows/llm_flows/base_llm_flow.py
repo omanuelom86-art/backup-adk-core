@@ -1116,9 +1116,7 @@ class BaseLlmFlow(ABC):
           yield response
           return
 
-        llm_request.config = (
-            llm_request.config or types.GenerateContentConfig()
-        )
+        llm_request.config = llm_request.config or types.GenerateContentConfig()
         llm_request.config.labels = llm_request.config.labels or {}
 
         # Add agent name as a label to the llm_request. This will help with
