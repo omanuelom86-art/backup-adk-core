@@ -29,12 +29,14 @@ from google.adk.platform import time as platform_time
 from sqlalchemy import delete
 from sqlalchemy import event
 from sqlalchemy import select
+from sqlalchemy import update # Import update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio import AsyncSession as DatabaseSessionFactory
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.orm.exc import StaleDataError # Import StaleDataError
 from sqlalchemy.pool import StaticPool
 from typing_extensions import override
 
@@ -143,13 +145,14 @@ class DatabaseSessionService(BaseSessionService):
     try:
       engine_kwargs = dict(kwargs)
       url = make_url(db_url)
-      if (
-          url.get_backend_name() == _SQLITE_DIALECT
-          and url.database == ":memory:"
-      ):
+      if url.get_backend_name() == _SQLITE_DIALECT:
         engine_kwargs.setdefault("poolclass", StaticPool)
         connect_args = dict(engine_kwargs.get("connect_args", {}))
         connect_args.setdefault("check_same_thread", False)
+        # For SQLite, use "IMMEDIATE" or "EXCLUSIVE" for stronger isolation,
+        # as "SERIALIZABLE" is not supported. "IMMEDIATE" will begin a
+        # transaction immediately, preventing other connections from writing.
+        connect_args.setdefault("isolation_level", "IMMEDIATE")
         engine_kwargs["connect_args"] = connect_args
       elif url.get_backend_name() != _SQLITE_DIALECT:
         engine_kwargs.setdefault("pool_pre_ping", True)
@@ -376,6 +379,7 @@ class DatabaseSessionService(BaseSessionService):
           state=session_state,
           create_time=now,
           update_time=now,
+          event_sequence=0, # Explicitly set for new sessions
       )
       sql_session.add(storage_session)
       await sql_session.commit()
@@ -385,7 +389,7 @@ class DatabaseSessionService(BaseSessionService):
           storage_app_state.state, storage_user_state.state, session_state
       )
       session = storage_session.to_session(
-          state=merged_state, is_sqlite=is_sqlite
+          state=merged_state, is_sqlite=is_sqlite, event_sequence=storage_session.event_sequence
       )
     return session
 
@@ -440,6 +444,8 @@ class DatabaseSessionService(BaseSessionService):
       app_state = storage_app_state.state if storage_app_state else {}
       user_state = storage_user_state.state if storage_user_state else {}
       session_state = storage_session.state
+      # event_sequence is now a direct attribute of storage_session
+      event_sequence = storage_session.event_sequence
 
       # Merge states
       merged_state = _merge_state(app_state, user_state, session_state)
@@ -448,7 +454,7 @@ class DatabaseSessionService(BaseSessionService):
       events = [e.to_event() for e in reversed(storage_events)]
       is_sqlite = self.db_engine.dialect.name == _SQLITE_DIALECT
       session = storage_session.to_session(
-          state=merged_state, events=events, is_sqlite=is_sqlite
+          state=merged_state, events=events, is_sqlite=is_sqlite, event_sequence=event_sequence
       )
     return session
 
@@ -497,8 +503,10 @@ class DatabaseSessionService(BaseSessionService):
         session_state = storage_session.state
         user_state = user_states_map.get(storage_session.user_id, {})
         merged_state = _merge_state(app_state, user_state, session_state)
+        # Pass event_sequence to to_session if it exists in state
+        event_sequence = storage_session.event_sequence
         sessions.append(
-            storage_session.to_session(state=merged_state, is_sqlite=is_sqlite)
+            storage_session.to_session(state=merged_state, is_sqlite=is_sqlite, event_sequence=event_sequence)
         )
       return ListSessionsResponse(sessions=sessions)
 
@@ -564,6 +572,16 @@ class DatabaseSessionService(BaseSessionService):
         if storage_session is None:
           raise ValueError(f"Session {session.id} not found.")
 
+        # When using version_id_col, SQLAlchemy automatically handles the
+        # event_sequence increment and optimistic concurrency check during commit.
+        # We just need to update the storage_session object's state and its
+        # event_sequence (which will be incremented by SQLAlchemy upon flush/commit).
+
+        # Update event_sequence in the storage_session object before commit.
+        # SQLAlchemy's version_id_col will use this value for the WHERE clause.
+        # It will also increment it after a successful commit.
+        storage_session.event_sequence = session.event_sequence
+
         storage_app_state = await _select_required_state(
             sql_session=sql_session,
             state_model=schema.StorageAppState,
@@ -591,27 +609,7 @@ class DatabaseSessionService(BaseSessionService):
             ),
         )
 
-        if (
-            storage_session.get_update_timestamp(is_sqlite)
-            > session.last_update_time
-        ):
-          # Reload the session from storage if it has been updated since it was
-          # loaded.
-          app_state = storage_app_state.state
-          user_state = storage_user_state.state
-          session_state = storage_session.state
-          session.state = _merge_state(app_state, user_state, session_state)
-
-          stmt = (
-              select(schema.StorageEvent)
-              .filter(schema.StorageEvent.app_name == session.app_name)
-              .filter(schema.StorageEvent.session_id == session.id)
-              .filter(schema.StorageEvent.user_id == session.user_id)
-              .order_by(schema.StorageEvent.timestamp.asc())
-          )
-          result = await sql_session.stream_scalars(stmt)
-          storage_events = [e async for e in result]
-          session.events = [e.to_event() for e in storage_events]
+        # Removed the old timestamp-based stale session check and reload logic.
 
         # Merge pre-extracted state deltas into storage.
         if has_app_delta:
@@ -623,6 +621,7 @@ class DatabaseSessionService(BaseSessionService):
               storage_user_state.state | state_deltas["user"]
           )
         if state_deltas["session"]:
+          # Merge other session state changes.
           storage_session.state = (
               storage_session.state | state_deltas["session"]
           )
@@ -636,14 +635,25 @@ class DatabaseSessionService(BaseSessionService):
         storage_session.update_time = update_time
         sql_session.add(schema.StorageEvent.from_event(session, event))
 
-        await sql_session.commit()
+        try:
+            await sql_session.commit()
+            # Update in-memory session's event_sequence after successful commit
+            # SQLAlchemy's version_id_col increments storage_session.event_sequence
+            # upon successful commit.
+            session.event_sequence = storage_session.event_sequence
+        except StaleDataError as e: # Catch StaleDataError for optimistic concurrency
+            raise ValueError(
+                "The session has been modified by another writer. "
+                "Please reload the session before appending events."
+            ) from e
 
         # Update timestamp with commit time
         session.last_update_time = storage_session.get_update_timestamp(
             is_sqlite
         )
 
-    # Also update the in-memory session
+    # Also update the in-memory session (handled by super().append_event)
+    # This call might also update last_update_time, but event_sequence is explicitly handled now.
     await super().append_event(session=session, event=event)
     return event
 
