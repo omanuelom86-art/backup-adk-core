@@ -460,7 +460,7 @@ class TestGenerateInferencesFromRootAgent:
 
   @pytest.mark.asyncio
   async def test_seed_events_are_appended_to_session(self, mocker, mock_runner):
-    """Tests that seed events from SessionInput.events are appended after create_session."""
+    """Tests that seed events from SessionInput.conversation_history are appended after create_session."""
     from google.adk.evaluation.eval_case import SessionInput
 
     mock_agent = mocker.MagicMock()
@@ -506,7 +506,7 @@ class TestGenerateInferencesFromRootAgent:
     initial_session = SessionInput(
         app_name="test_app",
         user_id="test_user",
-        events=[seed_event_1, seed_event_2],
+        conversation_history=[seed_event_1, seed_event_2],
     )
 
     await EvaluationGenerator._generate_inferences_from_root_agent(
@@ -527,7 +527,7 @@ class TestGenerateInferencesFromRootAgent:
 
   @pytest.mark.asyncio
   async def test_no_seed_events_when_events_is_none(self, mocker, mock_runner):
-    """Tests that append_event is not called when SessionInput.events is None."""
+    """Tests that append_event is not called when SessionInput.conversation_history is None."""
     from google.adk.evaluation.eval_case import SessionInput
 
     mock_agent = mocker.MagicMock()
