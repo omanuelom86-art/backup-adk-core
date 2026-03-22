@@ -230,12 +230,31 @@ class GeminiLlmConnection(BaseLlmConnection):
                   ' transient issue with the Vertex AI Search backend.',
                   grounding_metadata.retrieval_queries,
               )
+
+          # Standalone grounding_metadata event (when content is empty)
+          if (
+              not (content and content.parts)
+              and message.server_content.grounding_metadata
+              and not message.server_content.turn_complete
+          ):
+            yield LlmResponse(
+                grounding_metadata=message.server_content.grounding_metadata,
+                interrupted=message.server_content.interrupted,
+                model_version=self._model_version,
+            )
+
           if content and content.parts:
             llm_response = LlmResponse(
                 content=content,
                 interrupted=message.server_content.interrupted,
-                grounding_metadata=grounding_metadata,
+                model_version=self._model_version,
             )
+            # grounding_metadata is yielded again at turn_complete,
+            # so avoid duplicating it here if turn_complete is true.
+            if not message.server_content.turn_complete:
+              llm_response.grounding_metadata = (
+                  message.server_content.grounding_metadata
+              )
             if content.parts[0].text:
               text += content.parts[0].text
               llm_response.partial = True
@@ -260,6 +279,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                       finished=False,
                   ),
                   partial=True,
+                  model_version=self._model_version,
               )
             # finished=True and partial transcription may happen in the same
             # message.
@@ -270,6 +290,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                       finished=True,
                   ),
                   partial=False,
+                  model_version=self._model_version,
               )
               self._input_transcription_text = ''
           if message.server_content.output_transcription:
@@ -283,6 +304,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                       finished=False,
                   ),
                   partial=True,
+                  model_version=self._model_version,
               )
             if message.server_content.output_transcription.finished:
               yield LlmResponse(
@@ -291,6 +313,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                       finished=True,
                   ),
                   partial=False,
+                  model_version=self._model_version,
               )
               self._output_transcription_text = ''
           # The Gemini API might not send a transcription finished signal.
@@ -308,6 +331,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                       finished=True,
                   ),
                   partial=False,
+                  model_version=self._model_version,
               )
               self._input_transcription_text = ''
             if self._output_transcription_text:
@@ -317,6 +341,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                       finished=True,
                   ),
                   partial=False,
+                  model_version=self._model_version,
               )
               self._output_transcription_text = ''
           if message.server_content.turn_complete:
@@ -331,10 +356,11 @@ class GeminiLlmConnection(BaseLlmConnection):
                 turn_complete=True,
                 interrupted=message.server_content.interrupted,
                 grounding_metadata=last_grounding_metadata,
+                model_version=self._model_version,
             )
             last_grounding_metadata = None  # Reset after yielding
             break
-          # in case of empty content or parts, we sill surface it
+          # in case of empty content or parts, we still surface it
           # in case it's an interrupted message, we merge the previous partial
           # text. Other we don't merge. because content can be none when model
           # safety threshold is triggered
@@ -348,6 +374,7 @@ class GeminiLlmConnection(BaseLlmConnection):
               yield LlmResponse(
                   interrupted=message.server_content.interrupted,
                   grounding_metadata=last_grounding_metadata,
+                  model_version=self._model_version,
               )
         if message.tool_call:
           if text:
@@ -360,13 +387,15 @@ class GeminiLlmConnection(BaseLlmConnection):
           yield LlmResponse(
               content=types.Content(role='model', parts=parts),
               grounding_metadata=last_grounding_metadata,
+              model_version=self._model_version,
           )
           last_grounding_metadata = None
         if message.session_resumption_update:
           logger.debug('Received session resumption message: %s', message)
           yield (
               LlmResponse(
-                  live_session_resumption_update=message.session_resumption_update
+                  live_session_resumption_update=message.session_resumption_update,
+                  model_version=self._model_version,
               )
           )
 

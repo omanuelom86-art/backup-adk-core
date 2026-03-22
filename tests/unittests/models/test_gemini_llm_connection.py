@@ -154,6 +154,7 @@ async def test_receive_transcript_finished(
   msg.server_content.output_transcription = (
       finished_tx if tx_direction == 'output' else None
   )
+  msg.server_content.grounding_metadata = None
 
   async def gen():
     yield msg
@@ -792,6 +793,178 @@ async def test_send_history_filters_various_audio_mime_types(
   mock_gemini_session.send.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_receive_grounding_metadata_standalone(
+    gemini_connection, mock_gemini_session
+):
+  """Test receive handles standalone grounding metadata correctly."""
+  grounding_metadata = types.GroundingMetadata(
+      web_search_queries=['stock price of google'],
+      search_entry_point=types.SearchEntryPoint(
+          rendered_content='<p>Google</p>'
+      ),
+  )
+  mock_server_content = mock.create_autospec(
+      types.LiveServerContent, instance=True
+  )
+  mock_server_content.model_turn = None
+  mock_server_content.grounding_metadata = grounding_metadata
+  mock_server_content.turn_complete = False
+  mock_server_content.interrupted = False
+  mock_server_content.input_transcription = None
+  mock_server_content.output_transcription = None
+
+  mock_message = mock.create_autospec(types.LiveServerMessage, instance=True)
+  mock_message.usage_metadata = None
+  mock_message.server_content = mock_server_content
+  mock_message.tool_call = None
+  mock_message.session_resumption_update = None
+
+  async def mock_receive_generator():
+    yield mock_message
+
+  receive_mock = mock.Mock(return_value=mock_receive_generator())
+  mock_gemini_session.receive = receive_mock
+
+  responses = [resp async for resp in gemini_connection.receive()]
+
+  assert len(responses) == 1
+  assert responses[0].grounding_metadata == grounding_metadata
+  assert responses[0].content is None
+
+
+@pytest.mark.asyncio
+async def test_receive_grounding_metadata_with_content(
+    gemini_connection, mock_gemini_session
+):
+  """Test receive handles grounding metadata attached to regular content."""
+  grounding_metadata = types.GroundingMetadata(
+      web_search_queries=['stock price of google'],
+      search_entry_point=types.SearchEntryPoint(
+          rendered_content='<p>Google</p>'
+      ),
+  )
+  mock_content = types.Content(
+      role='model', parts=[types.Part.from_text(text='response text')]
+  )
+  mock_server_content = mock.create_autospec(
+      types.LiveServerContent, instance=True
+  )
+  mock_server_content.model_turn = mock_content
+  mock_server_content.grounding_metadata = grounding_metadata
+  mock_server_content.turn_complete = False
+  mock_server_content.interrupted = False
+  mock_server_content.input_transcription = None
+  mock_server_content.output_transcription = None
+
+  mock_message = mock.create_autospec(types.LiveServerMessage, instance=True)
+  mock_message.usage_metadata = None
+  mock_message.server_content = mock_server_content
+  mock_message.tool_call = None
+  mock_message.session_resumption_update = None
+
+  async def mock_receive_generator():
+    yield mock_message
+
+  receive_mock = mock.Mock(return_value=mock_receive_generator())
+  mock_gemini_session.receive = receive_mock
+
+  responses = [resp async for resp in gemini_connection.receive()]
+
+  assert len(responses) == 1
+  assert responses[0].grounding_metadata == grounding_metadata
+  assert responses[0].content == mock_content
+
+
+@pytest.mark.asyncio
+async def test_receive_tool_call_and_grounding_metadata_with_native_audio(
+    mock_gemini_session,
+):
+  """Test receive handles tool call followed by grounding metadata."""
+  connection = GeminiLlmConnection(
+      mock_gemini_session,
+      api_backend=GoogleLLMVariant.VERTEX_AI,
+      model_version='gemini-live-2.5-flash-native-audio',
+  )
+
+  # 1. Message with tool call (e.g., enterprise_web_search)
+  mock_tool_call_msg = mock.create_autospec(
+      types.LiveServerMessage, instance=True
+  )
+  mock_tool_call_msg.usage_metadata = None
+  mock_tool_call_msg.server_content = None
+  mock_tool_call_msg.session_resumption_update = None
+
+  function_call = types.FunctionCall(
+      name='enterprise_web_search',
+      args={'query': 'Google stock price today'},
+  )
+  mock_tool_call = mock.create_autospec(types.LiveServerToolCall, instance=True)
+  mock_tool_call.function_calls = [function_call]
+  mock_tool_call_msg.tool_call = mock_tool_call
+
+  # 2. Message with grounding metadata and audio content (native audio model)
+  grounding_metadata = types.GroundingMetadata(
+      web_search_queries=['Google stock price today'],
+      search_entry_point=types.SearchEntryPoint(
+          rendered_content='<p>Google</p>'
+      ),
+  )
+  audio_blob = types.Blob(data=b'\x00\xFF', mime_type='audio/pcm')
+  mock_content = types.Content(
+      role='model', parts=[types.Part(inline_data=audio_blob)]
+  )
+
+  mock_server_content = mock.create_autospec(
+      types.LiveServerContent, instance=True
+  )
+  mock_server_content.model_turn = mock_content
+  mock_server_content.grounding_metadata = grounding_metadata
+  mock_server_content.turn_complete = False
+  mock_server_content.interrupted = False
+  mock_server_content.input_transcription = None
+  mock_server_content.output_transcription = None
+
+  mock_metadata_msg = mock.create_autospec(
+      types.LiveServerMessage, instance=True
+  )
+  mock_metadata_msg.usage_metadata = None
+  mock_metadata_msg.server_content = mock_server_content
+  mock_metadata_msg.tool_call = None
+  mock_metadata_msg.session_resumption_update = None
+
+  async def mock_receive_generator():
+    yield mock_tool_call_msg
+    yield mock_metadata_msg
+
+  receive_mock = mock.Mock(return_value=mock_receive_generator())
+  mock_gemini_session.receive = receive_mock
+
+  responses = [resp async for resp in connection.receive()]
+
+  assert len(responses) == 2
+
+  # First response: the tool call
+  assert responses[0].content is not None
+  assert responses[0].content.parts is not None
+  assert responses[0].content.parts[0].function_call is not None
+  assert (
+      responses[0].content.parts[0].function_call.name
+      == 'enterprise_web_search'
+  )
+  assert responses[0].content.parts[0].function_call.args == {
+      'query': 'Google stock price today'
+  }
+  assert responses[0].grounding_metadata is None
+
+  # Second response: the audio content and grounding metadata
+  assert responses[1].grounding_metadata == grounding_metadata
+  assert responses[1].content == mock_content
+  assert responses[1].content is not None
+  assert responses[1].content.parts is not None
+  assert responses[1].content.parts[0].inline_data == audio_blob
+
+
 def _create_mock_receive_message(
     model_turn=None,
     grounding_metadata=None,
@@ -844,10 +1017,8 @@ async def test_receive_extracts_grounding_metadata(
 
   responses = [resp async for resp in gemini_connection.receive()]
 
-  # Should have at least 2 responses: content with grounding and turn_complete
   assert len(responses) >= 2
 
-  # Find response with content
   content_response = next((r for r in responses if r.content), None)
   assert content_response is not None
   assert content_response.grounding_metadata == mock_grounding_metadata
@@ -861,17 +1032,15 @@ async def test_receive_extracts_grounding_metadata(
 async def test_receive_grounding_metadata_at_turn_complete(
     gemini_connection, mock_gemini_session
 ):
-  """Test that grounding_metadata is included in turn_complete response if no text was built."""
+  """Test grounding_metadata on turn_complete when no text was built."""
   mock_grounding_metadata = types.GroundingMetadata(
       retrieval_queries=['test query'],
   )
 
-  # First message with grounding but no content
   message1 = _create_mock_receive_message(
       grounding_metadata=mock_grounding_metadata
   )
 
-  # Second message with turn_complete
   message2 = _create_mock_receive_message(turn_complete=True)
 
   async def mock_receive_generator():
@@ -883,10 +1052,8 @@ async def test_receive_grounding_metadata_at_turn_complete(
 
   responses = [resp async for resp in gemini_connection.receive()]
 
-  # Find turn_complete response
   turn_complete_response = next((r for r in responses if r.turn_complete), None)
   assert turn_complete_response is not None
-  # The grounding_metadata should be carried over to turn_complete
   assert turn_complete_response.grounding_metadata == mock_grounding_metadata
 
 
@@ -894,7 +1061,7 @@ async def test_receive_grounding_metadata_at_turn_complete(
 async def test_receive_grounding_metadata_with_text_and_turn_complete(
     gemini_connection, mock_gemini_session
 ):
-  """Test that grounding_metadata is preserved when text content is followed by turn_complete."""
+  """Test grounding_metadata with text then turn_complete."""
   mock_content = types.Content(
       role='model', parts=[types.Part.from_text(text='response text')]
   )
@@ -902,7 +1069,6 @@ async def test_receive_grounding_metadata_with_text_and_turn_complete(
       retrieval_queries=['test query'],
   )
 
-  # Message with both content and grounding, followed by turn_complete
   mock_message = _create_mock_receive_message(
       model_turn=mock_content,
       grounding_metadata=mock_grounding_metadata,
@@ -917,12 +1083,10 @@ async def test_receive_grounding_metadata_with_text_and_turn_complete(
 
   responses = [resp async for resp in gemini_connection.receive()]
 
-  # Find content response with grounding
   content_response = next((r for r in responses if r.content), None)
   assert content_response is not None
   assert content_response.grounding_metadata == mock_grounding_metadata
 
-  # Find turn_complete response - should also have grounding_metadata
   turn_complete_response = next((r for r in responses if r.turn_complete), None)
   assert turn_complete_response is not None
   assert turn_complete_response.grounding_metadata == mock_grounding_metadata
@@ -932,17 +1096,15 @@ async def test_receive_grounding_metadata_with_text_and_turn_complete(
 async def test_receive_grounding_metadata_with_tool_call(
     gemini_connection, mock_gemini_session
 ):
-  """Test that grounding_metadata is propagated with tool_call responses."""
+  """Test grounding_metadata propagated with tool_call responses."""
   mock_grounding_metadata = types.GroundingMetadata(
       retrieval_queries=['test query'],
   )
 
-  # First message with grounding metadata
   message1 = _create_mock_receive_message(
       grounding_metadata=mock_grounding_metadata
   )
 
-  # Second message with tool_call
   mock_function_call = types.FunctionCall(
       name='test_function', args={'param': 'value'}
   )
@@ -961,13 +1123,11 @@ async def test_receive_grounding_metadata_with_tool_call(
 
   responses = [resp async for resp in gemini_connection.receive()]
 
-  # Find tool_call response
   tool_call_response = next(
       (r for r in responses if r.content and r.content.parts[0].function_call),
       None,
   )
   assert tool_call_response is not None
-  # The grounding_metadata should be carried over to tool_call
   assert tool_call_response.grounding_metadata == mock_grounding_metadata
 
 
@@ -975,7 +1135,7 @@ async def test_receive_grounding_metadata_with_tool_call(
 async def test_receive_grounding_metadata_reset_after_tool_call(
     gemini_connection, mock_gemini_session
 ):
-  """Test that grounding_metadata is reset after a tool_call is yielded."""
+  """Test grounding_metadata reset after tool_call."""
   mock_grounding_metadata = types.GroundingMetadata(
       retrieval_queries=['test query'],
   )
@@ -1020,7 +1180,7 @@ async def test_receive_grounding_metadata_reset_after_tool_call(
 async def test_receive_grounding_metadata_accumulates_across_messages(
     gemini_connection, mock_gemini_session
 ):
-  """Test that grounding_metadata is accumulated across messages in a turn."""
+  """Test grounding_metadata accumulated across messages."""
   grounding1 = types.GroundingMetadata(
       retrieval_queries=['query1'],
   )
@@ -1072,12 +1232,11 @@ async def test_receive_grounding_metadata_accumulates_across_messages(
 async def test_receive_interrupted_with_pending_text_preserves_flag(
     gemini_connection, mock_gemini_session
 ):
-  """Test that interrupted flag is preserved when flushing pending text."""
+  """Test interrupted flag when flushing pending text."""
   mock_grounding_metadata = types.GroundingMetadata(
       retrieval_queries=['test query'],
   )
 
-  # First message with text content and grounding
   mock_content1 = types.Content(
       role='model', parts=[types.Part.from_text(text='partial')]
   )
@@ -1085,13 +1244,11 @@ async def test_receive_interrupted_with_pending_text_preserves_flag(
       model_turn=mock_content1, grounding_metadata=mock_grounding_metadata
   )
 
-  # Second message with more text
   mock_content2 = types.Content(
       role='model', parts=[types.Part.from_text(text=' text')]
   )
   message2 = _create_mock_receive_message(model_turn=mock_content2)
 
-  # Third message with interrupted signal
   message3 = _create_mock_receive_message(interrupted=True)
 
   async def mock_receive_generator():
@@ -1104,17 +1261,11 @@ async def test_receive_interrupted_with_pending_text_preserves_flag(
 
   responses = [resp async for resp in gemini_connection.receive()]
 
-  # Find the full text response that should have been flushed with interrupted=True
   full_text_responses = [
       r for r in responses if r.content and not r.partial and r.interrupted
   ]
-  assert (
-      len(full_text_responses) > 0
-  ), 'Should have interrupted full text response'
+  assert len(full_text_responses) > 0, 'Should have interrupted full text response'
 
-  # The full text response should have the accumulated text
   assert full_text_responses[0].content.parts[0].text == 'partial text'
-  # And should carry the grounding_metadata
   assert full_text_responses[0].grounding_metadata == mock_grounding_metadata
-  # And should have interrupted=True
   assert full_text_responses[0].interrupted is True
