@@ -138,6 +138,26 @@ def validate_header_name(header_name: str) -> None:
     )
 
 
+def validate_header_format(header_format: str) -> None:
+  """Validates that a header format string doesn't contain CRLF injection.
+
+  This prevents header injection attacks where malicious format strings
+  could inject additional headers via CRLF sequences.
+
+  Args:
+      header_format: The format string to validate.
+
+  Raises:
+      ValueError: If header_format contains CRLF sequences.
+  """
+  if "\r" in header_format or "\n" in header_format:
+    raise ValueError(
+        "Header format string cannot contain CRLF (carriage return or line feed) "
+        "characters due to header injection risk. "
+        f"Invalid format: {repr(header_format)}"
+    )
+
+
 def _validate_header_value(value: Any, allow_binary: bool = False) -> None:
   """Validates header values with RFC 7230 compliance and proper binary handling.
 

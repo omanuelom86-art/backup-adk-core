@@ -618,12 +618,6 @@ class Runner:
               # Directly return if the current agent in invocation context is
               # already final.
               return
-            if invocation_context.end_of_agents.get(
-                invocation_context.agent.name
-            ):
-              # Directly return if the current agent in invocation context is
-              # already final.
-              return
 
         async def execute(ctx: InvocationContext) -> AsyncGenerator[Event]:
           async with Aclosing(ctx.agent.run_async(ctx)) as agen:

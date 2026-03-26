@@ -656,3 +656,40 @@ class TestRFC7230Compliance:
     dangerous_binary = b"dangerous\x00data\x01with\x02control"
     with pytest.raises(ValueError, match="dangerous"):
       _validate_header_value(dangerous_binary, allow_binary=True)
+
+  def test_header_format_crlf_injection_protection(self):
+    """Test that header format strings with CRLF sequences are rejected."""
+    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
+    from google.adk.tools.mcp_tool._internal import validate_header_format
+
+    # Valid format strings should be accepted
+    valid_formats = [
+        "Bearer {value}",
+        "Basic {value}",
+        "key:{value}",
+        "Token {value}",
+        "{value}",
+    ]
+    for fmt in valid_formats:
+      validate_header_format(fmt)  # Should not raise
+
+    # Format strings with CRLF should be rejected
+    invalid_formats = [
+        "Bearer {value}\r\nX-Injected: evil",
+        "Bearer {value}\nInjected-Header: bad",
+        "Bearer {value}\rAnother: header",
+        "Bearer {value}\r\n",
+        "Bearer {value}\n",
+        "Bearer {value}\r",
+    ]
+    for fmt in invalid_formats:
+      with pytest.raises(ValueError, match="CRLF"):
+        validate_header_format(fmt)
+
+    # Test that create_session_state_header_provider validates format
+    with pytest.raises(ValueError, match="CRLF"):
+      create_session_state_header_provider(
+          state_key="token",
+          header_name="Authorization",
+          header_format="Bearer {value}\r\nX-Injected: evil"
+      )

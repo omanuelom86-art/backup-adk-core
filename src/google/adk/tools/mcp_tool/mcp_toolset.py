@@ -49,6 +49,7 @@ from ..load_mcp_resource_tool import LoadMcpResourceTool
 from ..tool_configs import BaseToolConfig
 from ..tool_configs import ToolArgsConfig
 from ._internal import sanitize_header_value
+from ._internal import validate_header_format
 from ._internal import validate_header_name
 from ._internal import validate_header_value
 from .mcp_session_manager import MCPSessionManager
@@ -144,8 +145,9 @@ def create_session_state_header_provider(
           )
       )
   """
-  # Validate header name upfront
+  # Validate header name and format upfront to prevent injection attacks
   validate_header_name(header_name)
+  validate_header_format(header_format)
 
   def provider(ctx: ReadonlyContext) -> Dict[str, str]:
     value = ctx.state.get(state_key, default_value)
