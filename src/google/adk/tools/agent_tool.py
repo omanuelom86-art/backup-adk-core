@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from typing import Any
+from typing import AsyncGenerator
 from typing import Optional
 from typing import TYPE_CHECKING
 
@@ -39,6 +40,9 @@ from .tool_context import ToolContext
 
 if TYPE_CHECKING:
   from ..agents.base_agent import BaseAgent
+  from ..events.event import Event
+  from ..runners import Runner
+  from ..sessions.session import Session
 
 
 def _get_input_schema(agent: BaseAgent) -> Optional[type[BaseModel]]:
@@ -186,13 +190,56 @@ class AgentTool(BaseTool):
     result.name = self.name
     return result
 
-  @override
-  async def run_async(
+  def _build_tool_result_from_content(
+      self, last_content: types.Content | None
+  ) -> Any:
+    """Builds the tool result from the last content event.
+
+    This method extracts text from content parts, validates against output_schema
+    if present, and returns the appropriate result type.
+
+    Args:
+      last_content: The last content event from the sub-agent, or None.
+
+    Returns:
+      The tool result. If output_schema is defined, returns a dict. Otherwise,
+      returns a string. Returns empty string if last_content is None.
+    """
+    if not last_content:
+      return ''
+
+    merged_text = '\n'.join(
+        p.text
+        for p in (last_content.parts or ())
+        if p and p.text and not p.thought
+    )
+    output_schema = _get_output_schema(self.agent)
+    if output_schema:
+      tool_result = output_schema.model_validate_json(merged_text).model_dump(
+          exclude_none=True
+      )
+    else:
+      tool_result = merged_text
+    return tool_result
+
+  async def _setup_runner_and_session(
       self,
       *,
       args: dict[str, Any],
       tool_context: ToolContext,
-  ) -> Any:
+  ) -> tuple[Runner, types.Content, Session]:
+    """Sets up the Runner and Session for sub-agent execution.
+
+    This helper method extracts the common setup logic used by both
+    run_async and run_async_with_events.
+
+    Args:
+      args: The function call arguments.
+      tool_context: The tool context.
+
+    Returns:
+      A tuple of (runner, content, session) ready for execution.
+    """
     from ..runners import Runner
     from ..sessions.in_memory_session_service import InMemorySessionService
 
@@ -246,10 +293,27 @@ class AgentTool(BaseTool):
         state=state_dict,
     )
 
+    return runner, content, session
+
+  @override
+  async def run_async(
+      self,
+      *,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+  ) -> Any:
+    runner, content, session = await self._setup_runner_and_session(
+        args=args, tool_context=tool_context
+    )
+
     last_content = None
+    invocation_context = tool_context._invocation_context
     async with Aclosing(
         runner.run_async(
-            user_id=session.user_id, session_id=session.id, new_message=content
+            user_id=session.user_id,
+            session_id=session.id,
+            new_message=content,
+            run_config=invocation_context.run_config,
         )
     ) as agen:
       async for event in agen:
@@ -263,17 +327,51 @@ class AgentTool(BaseTool):
     # to avoid "Attempted to exit cancel scope in a different task" errors
     await runner.close()
 
-    if last_content is None or last_content.parts is None:
-      return ''
-    merged_text = '\n'.join(
-        p.text for p in last_content.parts if p.text and not p.thought
+    return self._build_tool_result_from_content(last_content)
+
+  async def run_async_with_events(
+      self,
+      *,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+  ) -> AsyncGenerator['Event', None]:
+    """Runs the tool and yields events from the sub-agent in real-time.
+
+    This method yields events from the sub-agent as they are generated,
+    allowing the parent Runner to stream events to the caller. This enables
+    real-time visibility into sub-agent execution progress.
+
+    Args:
+      args: The function call arguments.
+      tool_context: The tool context.
+
+    Yields:
+      Events from the sub-agent as they are generated.
+    """
+    runner, content, session = await self._setup_runner_and_session(
+        args=args, tool_context=tool_context
     )
-    output_schema = _get_output_schema(self.agent)
-    if output_schema:
-      tool_result = validate_schema(output_schema, merged_text)
-    else:
-      tool_result = merged_text
-    return tool_result
+
+    # Yield events from the sub-agent as they are generated
+    invocation_context = tool_context._invocation_context
+    async with Aclosing(
+        runner.run_async(
+            user_id=session.user_id,
+            session_id=session.id,
+            new_message=content,
+            run_config=invocation_context.run_config,
+        )
+    ) as agen:
+      async for event in agen:
+        # Forward state delta to parent session.
+        if event.actions.state_delta:
+          tool_context.state.update(event.actions.state_delta)
+        # Yield the event to the parent Runner
+        yield event
+
+    # Clean up runner resources (especially MCP sessions)
+    # to avoid "Attempted to exit cancel scope in a different task" errors
+    await runner.close()
 
   @override
   @classmethod
