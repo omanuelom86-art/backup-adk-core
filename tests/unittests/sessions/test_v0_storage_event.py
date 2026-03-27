@@ -15,9 +15,13 @@
 from datetime import datetime
 from datetime import timezone
 
+from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.events.event_actions import EventCompaction
 from google.adk.sessions.schemas.v0 import StorageEvent
+from google.adk.sessions.schemas.v0 import _LEGACY_ERROR_MSG_MAX_LEN
+from google.adk.sessions.schemas.v0 import _TRUNCATION_SUFFIX
+from google.adk.sessions.session import Session
 from google.genai import types
 
 
@@ -48,3 +52,37 @@ def test_storage_event_v0_to_event_rehydrates_compaction_model():
   assert isinstance(event.actions.compaction, EventCompaction)
   assert event.actions.compaction.start_timestamp == 1.0
   assert event.actions.compaction.end_timestamp == 2.0
+
+
+def test_from_event_truncates_error_message_exceeding_varchar255():
+  session = Session(app_name="app", user_id="user", id="session_id")
+  event = Event(
+      id="event_id",
+      invocation_id="invocation_id",
+      author="author",
+      timestamp=1.0,
+      error_code="MALFORMED_FUNCTION_CALL",
+      error_message="x" * 300,
+  )
+
+  storage_event = StorageEvent.from_event(session, event)
+
+  assert len(storage_event.error_message) <= _LEGACY_ERROR_MSG_MAX_LEN
+  assert storage_event.error_message.endswith(_TRUNCATION_SUFFIX)
+
+
+def test_from_event_preserves_short_error_message():
+  session = Session(app_name="app", user_id="user", id="session_id")
+  short_message = "Malformed function call"
+  event = Event(
+      id="event_id",
+      invocation_id="invocation_id",
+      author="author",
+      timestamp=1.0,
+      error_code="MALFORMED_FUNCTION_CALL",
+      error_message=short_message,
+  )
+
+  storage_event = StorageEvent.from_event(session, event)
+
+  assert storage_event.error_message == short_message

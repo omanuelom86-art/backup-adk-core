@@ -61,6 +61,13 @@ from .shared import DEFAULT_MAX_VARCHAR_LENGTH
 from .shared import DynamicJSON
 from .shared import PreciseTimestamp
 
+# Legacy v0 databases may retain error_message as VARCHAR(255) from earlier
+# schema versions. create_all() is additive only, so existing columns are never
+# altered. Truncate on write to avoid StringDataRightTruncationError on those
+# databases.
+_LEGACY_ERROR_MSG_MAX_LEN = 255
+_TRUNCATION_SUFFIX = "...[truncated]"
+
 
 class DynamicPickleType(TypeDecorator):
   """Represents a type that can be pickled."""
@@ -298,7 +305,15 @@ class StorageEvent(Base):
         partial=event.partial,
         turn_complete=event.turn_complete,
         error_code=event.error_code,
-        error_message=event.error_message,
+        error_message=(
+            event.error_message[
+                : _LEGACY_ERROR_MSG_MAX_LEN - len(_TRUNCATION_SUFFIX)
+            ]
+            + _TRUNCATION_SUFFIX
+            if event.error_message
+            and len(event.error_message) > _LEGACY_ERROR_MSG_MAX_LEN
+            else event.error_message
+        ),
         interrupted=event.interrupted,
     )
     if event.content:
