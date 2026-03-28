@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from google.adk.platform import time as platform_time
 from google.genai import types
+from opentelemetry import trace
 from websockets.exceptions import ConnectionClosed
 from websockets.exceptions import ConnectionClosedOK
 
@@ -306,6 +307,7 @@ async def _run_and_handle_error(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
     model_response_event: Event,
+    parent_span: Optional[trace.Span] = None,
 ) -> AsyncGenerator[LlmResponse, None]:
   """Wraps an LLM response generator with error callback handling.
 
@@ -319,6 +321,9 @@ async def _run_and_handle_error(
     invocation_context: The invocation context.
     llm_request: The LLM request.
     model_response_event: The model response event.
+    parent_span: Optional parent span (e.g. call_llm) to re-activate for
+      error callbacks, ensuring on_model_error_callback sees the same
+      span context as before_model_callback (issue #4851).
 
   Yields:
     LlmResponse objects from the generator.
@@ -380,11 +385,23 @@ async def _run_and_handle_error(
     callback_context = CallbackContext(
         invocation_context, event_actions=model_response_event.actions
     )
-    error_response = await _run_on_model_error_callbacks(
-        callback_context=callback_context,
-        llm_request=llm_request,
-        error=model_error,
-    )
+    # Re-activate the parent span (call_llm) so on_model_error_callback
+    # sees the same span_id as before_model_callback (issue #4851).
+    # This is necessary because the inference span has exited and async
+    # context propagation across generator yields can be unreliable.
+    if parent_span is not None:
+      with trace.use_span(parent_span):
+        error_response = await _run_on_model_error_callbacks(
+            callback_context=callback_context,
+            llm_request=llm_request,
+            error=model_error,
+        )
+    else:
+      error_response = await _run_on_model_error_callbacks(
+          callback_context=callback_context,
+          llm_request=llm_request,
+          error=model_error,
+      )
     if error_response is not None:
       yield error_response
     else:
@@ -1102,28 +1119,47 @@ class BaseLlmFlow(ABC):
       llm_request: LlmRequest,
       model_response_event: Event,
   ) -> AsyncGenerator[LlmResponse, None]:
-    # Runs before_model_callback if it exists.
-    if response := await self._handle_before_model_callback(
-        invocation_context, llm_request, model_response_event
-    ):
-      yield response
-      return
-
-    llm_request.config = llm_request.config or types.GenerateContentConfig()
-    llm_request.config.labels = llm_request.config.labels or {}
-
-    # Add agent name as a label to the llm_request. This will help with slicing
-    # the billing reports on a per-agent basis.
-    if _ADK_AGENT_NAME_LABEL_KEY not in llm_request.config.labels:
-      llm_request.config.labels[_ADK_AGENT_NAME_LABEL_KEY] = (
-          invocation_context.agent.name
-      )
-
-    # Calls the LLM.
-    llm = self.__get_llm(invocation_context)
 
     async def _call_llm_with_tracing() -> AsyncGenerator[LlmResponse, None]:
       with tracer.start_as_current_span('call_llm') as span:
+        # Runs before_model_callback if it exists.
+        # This must be inside the call_llm span so that before_model_callback
+        # and after_model_callback/on_model_error_callback all share the same
+        # span context (fixes issue #4851).
+        if response := await self._handle_before_model_callback(
+            invocation_context, llm_request, model_response_event
+        ):
+          yield response
+          return
+
+        llm_request.config = llm_request.config or types.GenerateContentConfig()
+        llm_request.config.labels = llm_request.config.labels or {}
+
+        # Add agent name as a label to the llm_request. This will help with
+        # slicing the billing reports on a per-agent basis.
+        if _ADK_AGENT_NAME_LABEL_KEY not in llm_request.config.labels:
+          llm_request.config.labels[_ADK_AGENT_NAME_LABEL_KEY] = (
+              invocation_context.agent.name
+          )
+
+        # Calls the LLM.
+        llm = self.__get_llm(invocation_context)
+
+        async def _apply_after_model_callback(
+            response: LlmResponse,
+        ) -> LlmResponse:
+          """Applies after_model_callback within the call_llm span context.
+
+          Re-activates the call_llm span so after_model_callback sees the
+          same span_id as before_model_callback (issue #4851).
+          """
+          with trace.use_span(span):
+            if altered := await self._handle_after_model_callback(
+                invocation_context, response, model_response_event
+            ):
+              return altered
+          return response
+
         if invocation_context.run_config.support_cfc:
           invocation_context.live_request_queue = LiveRequestQueue()
           responses_generator = self.run_live(invocation_context)
@@ -1133,14 +1169,11 @@ class BaseLlmFlow(ABC):
                   invocation_context,
                   llm_request,
                   model_response_event,
+                  parent_span=span,
               )
           ) as agen:
             async for llm_response in agen:
-              # Runs after_model_callback if it exists.
-              if altered_llm_response := await self._handle_after_model_callback(
-                  invocation_context, llm_response, model_response_event
-              ):
-                llm_response = altered_llm_response
+              llm_response = await _apply_after_model_callback(llm_response)
               # only yield partial response in SSE streaming mode
               if (
                   invocation_context.run_config.streaming_mode
@@ -1166,6 +1199,7 @@ class BaseLlmFlow(ABC):
                   invocation_context,
                   llm_request,
                   model_response_event,
+                  parent_span=span,
               )
           ) as agen:
             async for llm_response in agen:
@@ -1176,11 +1210,7 @@ class BaseLlmFlow(ABC):
                   llm_response,
                   span,
               )
-              # Runs after_model_callback if it exists.
-              if altered_llm_response := await self._handle_after_model_callback(
-                  invocation_context, llm_response, model_response_event
-              ):
-                llm_response = altered_llm_response
+              llm_response = await _apply_after_model_callback(llm_response)
 
               yield llm_response
 
@@ -1235,6 +1265,7 @@ class BaseLlmFlow(ABC):
       invocation_context: InvocationContext,
       llm_request: LlmRequest,
       model_response_event: Event,
+      parent_span: Optional[trace.Span] = None,
   ) -> AsyncGenerator[LlmResponse, None]:
     async with Aclosing(
         _run_and_handle_error(
@@ -1242,6 +1273,7 @@ class BaseLlmFlow(ABC):
             invocation_context,
             llm_request,
             model_response_event,
+            parent_span=parent_span,
         )
     ) as agen:
       async for response in agen:
