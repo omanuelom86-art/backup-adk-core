@@ -307,6 +307,7 @@ async def _run_and_handle_error(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
     model_response_event: Event,
+    parent_span: Optional[trace.Span] = None,
 ) -> AsyncGenerator[LlmResponse, None]:
   """Wraps an LLM response generator with error callback handling.
 
@@ -320,6 +321,9 @@ async def _run_and_handle_error(
     invocation_context: The invocation context.
     llm_request: The LLM request.
     model_response_event: The model response event.
+    parent_span: Optional parent span (e.g. call_llm) to re-activate for
+      error callbacks, ensuring on_model_error_callback sees the same
+      span context as before_model_callback (issue #4851).
 
   Yields:
     LlmResponse objects from the generator.
@@ -381,11 +385,23 @@ async def _run_and_handle_error(
     callback_context = CallbackContext(
         invocation_context, event_actions=model_response_event.actions
     )
-    error_response = await _run_on_model_error_callbacks(
-        callback_context=callback_context,
-        llm_request=llm_request,
-        error=model_error,
-    )
+    # Re-activate the parent span (call_llm) so on_model_error_callback
+    # sees the same span_id as before_model_callback (issue #4851).
+    # This is necessary because the inference span has exited and async
+    # context propagation across generator yields can be unreliable.
+    if parent_span is not None:
+      with trace.use_span(parent_span):
+        error_response = await _run_on_model_error_callbacks(
+            callback_context=callback_context,
+            llm_request=llm_request,
+            error=model_error,
+        )
+    else:
+      error_response = await _run_on_model_error_callbacks(
+          callback_context=callback_context,
+          llm_request=llm_request,
+          error=model_error,
+      )
     if error_response is not None:
       yield error_response
     else:
@@ -1153,6 +1169,7 @@ class BaseLlmFlow(ABC):
                   invocation_context,
                   llm_request,
                   model_response_event,
+                  parent_span=span,
               )
           ) as agen:
             async for llm_response in agen:
@@ -1182,6 +1199,7 @@ class BaseLlmFlow(ABC):
                   invocation_context,
                   llm_request,
                   model_response_event,
+                  parent_span=span,
               )
           ) as agen:
             async for llm_response in agen:
@@ -1247,6 +1265,7 @@ class BaseLlmFlow(ABC):
       invocation_context: InvocationContext,
       llm_request: LlmRequest,
       model_response_event: Event,
+      parent_span: Optional[trace.Span] = None,
   ) -> AsyncGenerator[LlmResponse, None]:
     async with Aclosing(
         _run_and_handle_error(
@@ -1254,6 +1273,7 @@ class BaseLlmFlow(ABC):
             invocation_context,
             llm_request,
             model_response_event,
+            parent_span=parent_span,
         )
     ) as agen:
       async for response in agen:

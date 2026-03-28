@@ -18,18 +18,18 @@ When OpenTelemetry tracing is enabled, before_model_callback,
 after_model_callback, and on_model_error_callback must all execute within
 the same call_llm span so that plugins (e.g. BigQueryAgentAnalyticsPlugin)
 see a consistent span_id for LLM_REQUEST and LLM_RESPONSE events.
+
+These tests set up a real TracerProvider globally — rather than mocking
+the tracer — so that they validate the same code path used in production.
 """
 
 from typing import Optional
-from unittest import mock
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.llm_agent import Agent
-from google.adk.flows.llm_flows import base_llm_flow
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
-from google.adk.telemetry import tracing as adk_tracing
 from google.genai import types
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -38,10 +38,23 @@ import pytest
 from ... import testing_utils
 
 
-def _make_real_tracer():
-  """Create a real tracer that produces valid span IDs."""
+@pytest.fixture(autouse=True)
+def _setup_real_tracer_provider():
+  """Set up a real TracerProvider globally for realistic span validation.
+
+  This ensures that all code paths — including the module-level ``tracer``
+  in ``tracing.py`` — produce real spans with valid span IDs, matching
+  production behavior when a TracerProvider is configured.
+
+  Note: ``trace.get_tracer()`` returns a proxy that delegates to the
+  currently set TracerProvider, so setting the provider after import
+  correctly affects all existing tracer references.
+  """
   provider = TracerProvider()
-  return provider.get_tracer('test_tracer')
+  previous_provider = trace.get_tracer_provider()
+  trace.set_tracer_provider(provider)
+  yield
+  trace.set_tracer_provider(previous_provider)
 
 
 class SpanCapturingPlugin(BasePlugin):
@@ -104,7 +117,6 @@ async def test_before_and_after_model_callbacks_share_span_id():
   mismatch between LLM_REQUEST and LLM_RESPONSE events.
   """
   plugin = SpanCapturingPlugin()
-  real_tracer = _make_real_tracer()
 
   mock_model = testing_utils.MockModel.create(responses=['model_response'])
   agent = Agent(
@@ -112,12 +124,8 @@ async def test_before_and_after_model_callbacks_share_span_id():
       model=mock_model,
   )
 
-  with (
-      mock.patch.object(base_llm_flow, 'tracer', real_tracer),
-      mock.patch.object(adk_tracing, 'tracer', real_tracer),
-  ):
-    runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
-    events = await runner.run_async_with_new_session('test')
+  runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
+  events = await runner.run_async_with_new_session('test')
 
   # Both callbacks should have captured a span ID
   assert (
@@ -144,7 +152,6 @@ async def test_before_and_on_error_model_callbacks_share_span_id():
   same span as before_model_callback.
   """
   plugin = SpanCapturingPlugin()
-  real_tracer = _make_real_tracer()
 
   mock_model = testing_utils.MockModel.create(
       responses=[], error=SystemError('model error')
@@ -154,12 +161,8 @@ async def test_before_and_on_error_model_callbacks_share_span_id():
       model=mock_model,
   )
 
-  with (
-      mock.patch.object(base_llm_flow, 'tracer', real_tracer),
-      mock.patch.object(adk_tracing, 'tracer', real_tracer),
-  ):
-    runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
-    events = await runner.run_async_with_new_session('test')
+  runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
+  events = await runner.run_async_with_new_session('test')
 
   # Both callbacks should have captured a span ID
   assert (
@@ -206,7 +209,6 @@ async def test_before_model_callback_short_circuit_has_span():
       )
 
   plugin = ShortCircuitPlugin()
-  real_tracer = _make_real_tracer()
 
   mock_model = testing_utils.MockModel.create(responses=['model_response'])
   agent = Agent(
@@ -214,12 +216,8 @@ async def test_before_model_callback_short_circuit_has_span():
       model=mock_model,
   )
 
-  with (
-      mock.patch.object(base_llm_flow, 'tracer', real_tracer),
-      mock.patch.object(adk_tracing, 'tracer', real_tracer),
-  ):
-    runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
-    events = await runner.run_async_with_new_session('test')
+  runner = testing_utils.TestInMemoryRunner(agent, plugins=[plugin])
+  events = await runner.run_async_with_new_session('test')
 
   # The callback should have a valid (non-zero) span ID from the call_llm span
   assert plugin.span_id is not None and plugin.span_id != 0, (
