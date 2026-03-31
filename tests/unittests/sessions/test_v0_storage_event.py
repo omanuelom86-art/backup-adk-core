@@ -52,7 +52,9 @@ def test_storage_event_v0_to_event_rehydrates_compaction_model():
   assert event.actions.compaction.end_timestamp == 2.0
 
 
-def test_from_event_truncates_error_message_exceeding_varchar255():
+def test_from_event_truncates_error_message_exceeding_varchar255(caplog):
+  import logging
+
   session = Session(app_name="app", user_id="user", id="session_id")
   event = Event(
       id="event_id",
@@ -63,9 +65,12 @@ def test_from_event_truncates_error_message_exceeding_varchar255():
       error_message="x" * 300,
   )
 
-  storage_event = StorageEvent.from_event(session, event)
+  with caplog.at_level(logging.WARNING):
+    storage_event = StorageEvent.from_event(session, event)
 
   assert storage_event.error_message == "x" * 241 + "...[truncated]"
+  assert any("truncated" in r.message for r in caplog.records)
+  assert any("x" * 300 in r.message for r in caplog.records)
 
 
 def test_from_event_preserves_short_error_message():
