@@ -139,7 +139,35 @@ class GeminiLlmConnection(BaseLlmConnection):
     else:
       raise ValueError('Unsupported input type: %s' % type(input))
 
-  def __build_full_text_response(self, text: str):
+  @staticmethod
+  def _merge_grounding_metadata(
+      existing: types.GroundingMetadata | None,
+      new: types.GroundingMetadata | None,
+  ) -> types.GroundingMetadata | None:
+    """Merges two GroundingMetadata instances, accumulating list fields."""
+    if existing is None:
+      return new
+    if new is None:
+      return existing
+    existing_data = existing.model_dump(exclude_none=True)
+    new_data = new.model_dump(exclude_none=True)
+    for key, val in new_data.items():
+      if (
+          isinstance(val, list)
+          and key in existing_data
+          and isinstance(existing_data[key], list)
+      ):
+        existing_data[key] = existing_data[key] + val
+      else:
+        existing_data[key] = val
+    return types.GroundingMetadata(**existing_data)
+
+  def __build_full_text_response(
+      self,
+      text: str,
+      grounding_metadata: types.GroundingMetadata | None = None,
+      interrupted: bool = False,
+  ):
     """Builds a full text response.
 
     The text should not be partial and the returned LlmResponse is not
@@ -147,6 +175,8 @@ class GeminiLlmConnection(BaseLlmConnection):
 
     Args:
       text: The text to be included in the response.
+      grounding_metadata: Optional grounding metadata to include.
+      interrupted: Whether this response was interrupted.
 
     Returns:
       An LlmResponse containing the full text.
@@ -156,6 +186,8 @@ class GeminiLlmConnection(BaseLlmConnection):
             role='model',
             parts=[types.Part.from_text(text=text)],
         ),
+        grounding_metadata=grounding_metadata,
+        interrupted=interrupted,
     )
 
   async def receive(self) -> AsyncGenerator[LlmResponse, None]:
@@ -166,6 +198,7 @@ class GeminiLlmConnection(BaseLlmConnection):
     """
 
     text = ''
+    last_grounding_metadata = None
     async with Aclosing(self._gemini_session.receive()) as agen:
       # TODO(b/440101573): Reuse StreamingResponseAggregator to accumulate
       # partial content and emit responses as needed.
@@ -179,6 +212,24 @@ class GeminiLlmConnection(BaseLlmConnection):
           )
         if message.server_content:
           content = message.server_content.model_turn
+          # Extract grounding_metadata from server_content (for VertexAiSearchTool, etc.)
+          grounding_metadata = message.server_content.grounding_metadata
+          if grounding_metadata:
+            last_grounding_metadata = self._merge_grounding_metadata(
+                last_grounding_metadata, grounding_metadata
+            )
+            # Warn if grounding_metadata is incomplete (has queries but no chunks)
+            # This helps identify backend issues with Vertex AI Search
+            if (
+                grounding_metadata.retrieval_queries
+                and not grounding_metadata.grounding_chunks
+            ):
+              logger.warning(
+                  'Incomplete grounding_metadata received: retrieval_queries=%s'
+                  ' but grounding_chunks is empty. This may indicate a'
+                  ' transient issue with the Vertex AI Search backend.',
+                  grounding_metadata.retrieval_queries,
+              )
 
           # Standalone grounding_metadata event (when content is empty)
           if (
@@ -209,7 +260,9 @@ class GeminiLlmConnection(BaseLlmConnection):
               llm_response.partial = True
             # don't yield the merged text event when receiving audio data
             elif text and not content.parts[0].inline_data:
-              yield self.__build_full_text_response(text)
+              yield self.__build_full_text_response(
+                  text, last_grounding_metadata
+              )
               text = ''
             yield llm_response
           # Note: in some cases, tool_call may arrive before
@@ -293,14 +346,19 @@ class GeminiLlmConnection(BaseLlmConnection):
               self._output_transcription_text = ''
           if message.server_content.turn_complete:
             if text:
-              yield self.__build_full_text_response(text)
+              yield self.__build_full_text_response(
+                  text,
+                  last_grounding_metadata,
+                  interrupted=message.server_content.interrupted,
+              )
               text = ''
             yield LlmResponse(
                 turn_complete=True,
                 interrupted=message.server_content.interrupted,
-                grounding_metadata=message.server_content.grounding_metadata,
+                grounding_metadata=last_grounding_metadata,
                 model_version=self._model_version,
             )
+            last_grounding_metadata = None  # Reset after yielding
             break
           # in case of empty content or parts, we still surface it
           # in case it's an interrupted message, we merge the previous partial
@@ -308,16 +366,19 @@ class GeminiLlmConnection(BaseLlmConnection):
           # safety threshold is triggered
           if message.server_content.interrupted:
             if text:
-              yield self.__build_full_text_response(text)
+              yield self.__build_full_text_response(
+                  text, last_grounding_metadata, interrupted=True
+              )
               text = ''
             else:
               yield LlmResponse(
                   interrupted=message.server_content.interrupted,
+                  grounding_metadata=last_grounding_metadata,
                   model_version=self._model_version,
               )
         if message.tool_call:
           if text:
-            yield self.__build_full_text_response(text)
+            yield self.__build_full_text_response(text, last_grounding_metadata)
             text = ''
           parts = [
               types.Part(function_call=function_call)
@@ -325,8 +386,10 @@ class GeminiLlmConnection(BaseLlmConnection):
           ]
           yield LlmResponse(
               content=types.Content(role='model', parts=parts),
+              grounding_metadata=last_grounding_metadata,
               model_version=self._model_version,
           )
+          last_grounding_metadata = None
         if message.session_resumption_update:
           logger.debug('Received session resumption message: %s', message)
           yield (
