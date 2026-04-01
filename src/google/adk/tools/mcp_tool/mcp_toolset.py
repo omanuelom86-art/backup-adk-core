@@ -63,6 +63,8 @@ from .types import HeaderProvider
 
 logger = logging.getLogger("google_adk." + __name__)
 
+T = TypeVar("T")
+
 
 def create_session_state_header_provider(
     state_key: str,
@@ -94,7 +96,8 @@ def create_session_state_header_provider(
   **Security Best Practices:**
 
   1. **Token Security**: Use ``request_state`` for sensitive, short-lived tokens
-    (JWTs, API keys) instead of ``session.state`` to avoid persisting sensitive data.
+    (JWTs, API keys) instead of ``session.state`` to avoid persisting
+    sensitive data.
 
   2. **Header Validation**: Header names and values are automatically validated
     according to RFC 7230 to prevent injection attacks.
@@ -141,7 +144,9 @@ def create_session_state_header_provider(
       response = await agent.run(
           RunAgentRequest(
               session_id="user-123",
-              request_state={"jwt_token": "eyJhbG..."}  # Ephemeral, not persisted
+              request_state={  # Ephemeral, not persisted
+                  "jwt_token": "eyJhbG..."
+              }
           )
       )
   """
@@ -157,6 +162,10 @@ def create_session_state_header_provider(
 
     validate_header_value(state_key, value, strict=strict)
     formatted_value = header_format.format(value=value)
+    # Strip CRLF from the interpolated value to prevent header injection.
+    # The format string is validated at construction time, but the runtime
+    # value comes from session state and must never contain CRLF here.
+    formatted_value = formatted_value.replace("\r", "").replace("\n", "")
     sanitized_value = sanitize_header_value(formatted_value)
 
     return {header_name: sanitized_value}

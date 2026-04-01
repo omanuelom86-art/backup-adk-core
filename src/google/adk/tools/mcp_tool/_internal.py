@@ -152,9 +152,9 @@ def validate_header_format(header_format: str) -> None:
   """
   if "\r" in header_format or "\n" in header_format:
     raise ValueError(
-        "Header format string cannot contain CRLF (carriage return or line feed) "
-        "characters due to header injection risk. "
-        f"Invalid format: {repr(header_format)}"
+        "Header format string cannot contain CRLF (carriage return or line"
+        " feed) characters due to header injection risk. Invalid format:"
+        f" {repr(header_format)}"
     )
 
 

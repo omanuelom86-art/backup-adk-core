@@ -549,24 +549,35 @@ class TestRFC7230Compliance:
       result = sanitize_header_value(input_val)
       assert result == expected
 
-  def test_header_value_preserves_rfc_folding(self):
-    """Test that legitimate CRLF sequences for header folding are preserved."""
-    from google.adk.tools.mcp_tool._internal import sanitize_header_value
+  def test_header_value_crlf_stripped_in_provider(self):
+    """Test that CRLF in state values is stripped to prevent header injection."""
+    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
 
-    # Multi-line headers with proper folding should be preserved (RFC 7230 §3.2.4)
-    folding_cases = [
-        ("Authorization: Bearer token", "Authorization: Bearer token"),
-        ("X-Custom: value1\r\n\tvalue2", "X-Custom: value1\r\n\tvalue2"),
-        ("X-Header: line1\r\n line2", "X-Header: line1\r\n line2"),
-        (
-            "Content-Type: application/json\r\n\tcharset=utf-8",
-            "Content-Type: application/json\r\n\tcharset=utf-8",
-        ),
+    # CRLF in the token value should be stripped from the final header
+    malicious_cases = [
+        ("tok\r\nX-Injected: evil", "Bearer tokX-Injected: evil"),
+        ("tok\nInjected: bad", "Bearer tokInjected: bad"),
+        ("tok\rAnother: header", "Bearer tokAnother: header"),
+        ("tok\r\n", "Bearer tok"),
+        ("tok\n", "Bearer tok"),
+        ("tok\r", "Bearer tok"),
     ]
 
-    for folding_case in folding_cases:
-      result = sanitize_header_value(folding_case[0])
-      assert result == folding_case[1]
+    for malicious_value, expected_header in malicious_cases:
+      mock_context = Mock(spec=ReadonlyContext)
+      mock_context.state = {"jwt_token": malicious_value}
+      provider = create_session_state_header_provider(state_key="jwt_token")
+      headers = provider(mock_context)
+      assert headers == {
+          "Authorization": expected_header
+      }, f"Failed for value {malicious_value!r}"
+
+    # Clean values should be unchanged
+    mock_context = Mock(spec=ReadonlyContext)
+    mock_context.state = {"jwt_token": "clean-token-123"}
+    provider = create_session_state_header_provider(state_key="jwt_token")
+    headers = provider(mock_context)
+    assert headers == {"Authorization": "Bearer clean-token-123"}
 
   def test_header_value_validation_rfc_compliant(self):
     """Test that header value validation is RFC 7230 compliant."""
@@ -659,8 +670,8 @@ class TestRFC7230Compliance:
 
   def test_header_format_crlf_injection_protection(self):
     """Test that header format strings with CRLF sequences are rejected."""
-    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
     from google.adk.tools.mcp_tool._internal import validate_header_format
+    from google.adk.tools.mcp_tool.mcp_toolset import create_session_state_header_provider
 
     # Valid format strings should be accepted
     valid_formats = [
@@ -691,5 +702,5 @@ class TestRFC7230Compliance:
       create_session_state_header_provider(
           state_key="token",
           header_name="Authorization",
-          header_format="Bearer {value}\r\nX-Injected: evil"
+          header_format="Bearer {value}\r\nX-Injected: evil",
       )
