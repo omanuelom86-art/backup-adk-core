@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections import ChainMap
 from types import MappingProxyType
 from typing import Any
-from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
