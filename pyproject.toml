@@ -129,6 +129,7 @@ test = [
   "litellm>=1.75.5, <=1.82.6",                      # For LiteLLM tests. Upper bound pinned: versions 1.82.7+ compromised in supply chain attack.
   "llama-index-readers-file>=0.4.0",              # For retrieval tests
   "openai>=1.100.2",                              # For LiteLLM
+  "opentelemetry-instrumentation-fastapi>=0.48b0, <1.0.0",
   "opentelemetry-instrumentation-google-genai>=0.3b0, <1.0.0",
   "pypika>=0.50.0",                               # For crewai->chromadb dependency
   "pytest-asyncio>=0.25.0",
@@ -168,7 +169,12 @@ extensions = [
   "toolbox-adk>=1.0.0, <2.0.0",                 # For tools.toolbox_toolset.ToolboxToolset
 ]
 
-otel-gcp = ["opentelemetry-instrumentation-google-genai>=0.6b0, <1.0.0"]
+otel-gcp = [
+  # go/keep-sorted start
+  "opentelemetry-instrumentation-fastapi>=0.48b0, <1.0.0",
+  "opentelemetry-instrumentation-google-genai>=0.6b0, <1.0.0",
+  # go/keep-sorted end
+]
 
 toolbox = ["toolbox-adk>=1.0.0, <2.0.0"]
 
