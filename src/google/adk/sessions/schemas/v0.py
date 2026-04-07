@@ -29,9 +29,12 @@ from __future__ import annotations
 from datetime import datetime
 from datetime import timezone
 import json
+import logging
 import pickle
 from typing import Any
 from typing import Optional
+
+logger = logging.getLogger("google_adk." + __name__)
 
 from google.adk.platform import uuid as platform_uuid
 from google.genai import types
@@ -60,6 +63,13 @@ from .shared import DEFAULT_MAX_KEY_LENGTH
 from .shared import DEFAULT_MAX_VARCHAR_LENGTH
 from .shared import DynamicJSON
 from .shared import PreciseTimestamp
+
+# Legacy v0 databases may retain error_message as VARCHAR(255) from earlier
+# schema versions. create_all() is additive only, so existing columns are never
+# altered. Truncate on write to avoid StringDataRightTruncationError on those
+# databases.
+_LEGACY_ERROR_MSG_MAX_LEN = 255
+_TRUNCATION_SUFFIX = "...[truncated]"
 
 
 class DynamicPickleType(TypeDecorator):
@@ -284,6 +294,19 @@ class StorageEvent(Base):
 
   @classmethod
   def from_event(cls, session: Session, event: Event) -> StorageEvent:
+    error_message = event.error_message
+    if error_message and len(error_message) > _LEGACY_ERROR_MSG_MAX_LEN:
+      logger.warning(
+          "error_message for event %s exceeds %d characters and will be"
+          " truncated. Full message: %s",
+          event.id,
+          _LEGACY_ERROR_MSG_MAX_LEN,
+          error_message,
+      )
+      error_message = (
+          error_message[: _LEGACY_ERROR_MSG_MAX_LEN - len(_TRUNCATION_SUFFIX)]
+          + _TRUNCATION_SUFFIX
+      )
     storage_event = StorageEvent(
         id=event.id,
         invocation_id=event.invocation_id,
@@ -298,7 +321,7 @@ class StorageEvent(Base):
         partial=event.partial,
         turn_complete=event.turn_complete,
         error_code=event.error_code,
-        error_message=event.error_message,
+        error_message=error_message,
         interrupted=event.interrupted,
     )
     if event.content:
