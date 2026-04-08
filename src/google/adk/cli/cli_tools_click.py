@@ -24,8 +24,13 @@ import logging
 import os
 from pathlib import Path
 import tempfile
-import textwrap
 from typing import Optional
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from ..apps.app import App
+
+import textwrap
 
 import click
 from click.core import ParameterSource
@@ -37,6 +42,7 @@ from . import cli_deploy
 from .. import version
 from ..agents.run_config import StreamingMode
 from ..evaluation.constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
+from ..utils.app_loader import load_app_from_module
 from ..features import FeatureName
 from ..features import override_feature_enabled
 from .cli import run_cli
@@ -916,6 +922,13 @@ def cli_eval(
   )
 
   try:
+    # Try to load App if available (for plugin support like ReflectAndRetryToolPlugin)
+    app = load_app_from_module(agent_module_file_path)
+
+    if app:
+      logger.info("Using App instance for evaluation (plugins will be applied)")
+    else:
+      logger.info("No App found, using root_agent directly")
     metric_evaluator_registry = DEFAULT_METRIC_EVALUATOR_REGISTRY
     if eval_config.custom_metrics:
       for (
@@ -938,6 +951,7 @@ def cli_eval(
         root_agent=root_agent,
         eval_sets_manager=eval_sets_manager,
         eval_set_results_manager=eval_set_results_manager,
+        app=app,  # NEW: Pass app if available
         user_simulator_provider=user_simulator_provider,
         metric_evaluator_registry=metric_evaluator_registry,
     )

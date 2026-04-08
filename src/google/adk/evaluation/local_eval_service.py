@@ -20,6 +20,11 @@ import logging
 from typing import AsyncGenerator
 from typing import Callable
 from typing import Optional
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from ..apps.app import App
+
 import uuid
 
 from typing_extensions import override
@@ -34,6 +39,7 @@ from ..sessions.in_memory_session_service import InMemorySessionService
 from ..utils._client_labels_utils import client_label_context
 from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
 from ..utils.feature_decorator import experimental
+from .app_inference_adapter import AppInferenceAdapter
 from .base_eval_service import BaseEvalService
 from .base_eval_service import EvaluateConfig
 from .base_eval_service import EvaluateRequest
@@ -42,6 +48,7 @@ from .base_eval_service import InferenceResult
 from .base_eval_service import InferenceStatus
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
+from .eval_case import SessionInput
 from .eval_metrics import EvalMetric
 from .eval_metrics import EvalMetricResult
 from .eval_metrics import EvalMetricResultDetails
@@ -121,11 +128,13 @@ class LocalEvalService(BaseEvalService):
       artifact_service: Optional[BaseArtifactService] = None,
       eval_set_results_manager: Optional[EvalSetResultsManager] = None,
       session_id_supplier: Callable[[], str] = _get_session_id,
+      app: Optional['App'] = None,
       user_simulator_provider: UserSimulatorProvider = UserSimulatorProvider(),
       memory_service: Optional[BaseMemoryService] = None,
   ):
     self._root_agent = root_agent
     self._eval_sets_manager = eval_sets_manager
+    self._app = app
     metric_evaluator_registry = (
         metric_evaluator_registry or DEFAULT_METRIC_EVALUATOR_REGISTRY
     )
@@ -238,6 +247,37 @@ class LocalEvalService(BaseEvalService):
     The EvalCaseResult contains scores for each metric per invocation and the
     overall score.
     """
+    # Handle failed inferences early - skip evaluation
+    if (
+        inference_result.status == InferenceStatus.FAILURE
+        or inference_result.inferences is None
+    ):
+      # We still need to fetch eval_case to get the correct user_id.
+      eval_case = self._eval_sets_manager.get_eval_case(
+          app_name=inference_result.app_name,
+          eval_set_id=inference_result.eval_set_id,
+          eval_case_id=inference_result.eval_case_id,
+      )
+      user_id = (
+          eval_case.session_input.user_id
+          if eval_case
+          and eval_case.session_input
+          and eval_case.session_input.user_id
+          else 'test_user_id'
+      )
+      eval_case_result = EvalCaseResult(
+          eval_set_file=inference_result.eval_set_id,
+          eval_set_id=inference_result.eval_set_id,
+          eval_id=inference_result.eval_case_id,
+          final_eval_status=EvalStatus.NOT_EVALUATED,
+          overall_eval_metric_results=[],
+          eval_metric_result_per_invocation=[],
+          session_id=inference_result.session_id,
+          session_details=None,
+          user_id=user_id,
+      )
+      return (inference_result, eval_case_result)
+
     eval_case = self._eval_sets_manager.get_eval_case(
         app_name=inference_result.app_name,
         eval_set_id=inference_result.eval_set_id,
@@ -481,25 +521,37 @@ class LocalEvalService(BaseEvalService):
     )
 
     try:
+      # Use App if available (so plugins like ReflectAndRetryToolPlugin run)
       with client_label_context(EVAL_CLIENT_LABEL):
-        inferences = (
-            await EvaluationGenerator._generate_inferences_from_root_agent(
-                root_agent=root_agent,
-                user_simulator=self._user_simulator_provider.provide(eval_case),
-                initial_session=initial_session,
-                session_id=session_id,
-                session_service=self._session_service,
-                artifact_service=self._artifact_service,
-                memory_service=self._memory_service,
-            )
-        )
+        # Extract common arguments to reduce duplication
+        common_args = {
+            'user_simulator': self._user_simulator_provider.provide(eval_case),
+            'initial_session': initial_session,
+            'session_id': session_id,
+            'session_service': self._session_service,
+            'artifact_service': self._artifact_service,
+            'memory_service': self._memory_service,
+        }
+
+        if self._app is not None:
+          inferences = await AppInferenceAdapter.generate_inferences_from_app(
+              app=self._app, **common_args
+          )
+        else:
+          # Fallback to direct root_agent usage (existing behavior)
+          inferences = (
+              await EvaluationGenerator._generate_inferences_from_root_agent(
+                  root_agent=root_agent, **common_args
+              )
+          )
 
       inference_result.inferences = inferences
       inference_result.status = InferenceStatus.SUCCESS
 
       return inference_result
+
     except Exception as e:
-      # We intentionally catch the Exception as we don't failures to affect
+      # We intentionally catch the Exception as we don't want failures to affect
       # other inferences.
       logger.error(
           'Inference failed for eval case `%s` with error %s.',
