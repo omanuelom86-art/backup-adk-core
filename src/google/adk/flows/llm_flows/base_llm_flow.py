@@ -738,17 +738,14 @@ class BaseLlmFlow(ABC):
       else:
         return invocation_context.agent.name
 
+
     while True:
       async with Aclosing(llm_connection.receive()) as agen:
         async for llm_response in agen:
-          if llm_response.live_session_resumption_update:
-            logger.info(
-                'Update session resumption handle:'
-                f' {llm_response.live_session_resumption_update}.'
-            )
-            invocation_context.live_session_resumption_handle = (
-                llm_response.live_session_resumption_update.new_handle
-            )
+          model_response_event = Event(
+              id=Event.new_id(),
+              invocation_id=invocation_context.invocation_id,
+              author=get_author_for_event(llm_response),
           if llm_response.go_away:
             logger.info(f'Received go away signal: {llm_response.go_away}')
             # The server signals that it will close the connection soon.
@@ -1008,6 +1005,25 @@ class BaseLlmFlow(ABC):
     ) as agen:
       async for event in agen:
         yield event
+
+    # Handle session resumption updates for cross-connection resumption.
+    # Must be before skip condition - resumption updates have no content.
+    if llm_response.live_session_resumption_update:
+      # Update internal handle for auto-resumption within run_live()
+      logger.info(
+          'Update session resumption handle: %s',
+          llm_response.live_session_resumption_update,
+      )
+      invocation_context.live_session_resumption_handle = (
+          llm_response.live_session_resumption_update.new_handle
+      )
+
+      # Expose update in event for application-level cross-connection resumption
+      model_response_event.live_session_resumption_update = (
+          llm_response.live_session_resumption_update
+      )
+      yield model_response_event
+      return
 
     # Skip the model response event if there is no content and no error code.
     # This is needed for the code executor to trigger another loop.
