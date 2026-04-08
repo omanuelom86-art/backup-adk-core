@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.context_cache_config import ContextCacheConfig
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.live_request_queue import LiveRequestQueue
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
@@ -31,12 +32,16 @@ from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactServ
 from google.adk.cli.utils.agent_loader import AgentLoader
 from google.adk.errors.session_not_found_error import SessionNotFoundError
 from google.adk.events.event import Event
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.genai import types
 import pytest
+
+from tests.unittests import testing_utils
 
 TEST_APP_ID = "test_app"
 TEST_USER_ID = "test_user"
@@ -336,8 +341,6 @@ async def test_run_live_auto_create_session():
   )
 
   # An empty LiveRequestQueue is sufficient for our mock agent.
-  from google.adk.agents.live_request_queue import LiveRequestQueue
-
   live_queue = LiveRequestQueue()
 
   agen = runner.run_live(
@@ -1421,6 +1424,371 @@ async def test_get_session_config_limits_events():
       config=GetSessionConfig(num_recent_events=3),
   )
   assert len(limited_session.events) == 3
+
+
+class TestRunnerMetadata:
+  """Tests for Runner metadata parameter functionality."""
+
+  def setup_method(self):
+    """Set up test fixtures."""
+    self.session_service = InMemorySessionService()
+    self.artifact_service = InMemoryArtifactService()
+    self.root_agent = MockLlmAgent("root_agent")
+    self.runner = Runner(
+        app_name="test_app",
+        agent=self.root_agent,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+  def test_new_invocation_context_with_metadata(self):
+    """Test that _new_invocation_context correctly passes metadata."""
+    mock_session = Session(
+        id=TEST_SESSION_ID,
+        app_name=TEST_APP_ID,
+        user_id=TEST_USER_ID,
+        events=[],
+    )
+
+    test_metadata = {"user_id": "test123", "trace_id": "trace456"}
+    invocation_context = self.runner._new_invocation_context(
+        mock_session, metadata=test_metadata
+    )
+
+    assert invocation_context.metadata == test_metadata
+    assert invocation_context.metadata["user_id"] == "test123"
+    assert invocation_context.metadata["trace_id"] == "trace456"
+
+  def test_new_invocation_context_without_metadata(self):
+    """Test that _new_invocation_context works without metadata."""
+    mock_session = Session(
+        id=TEST_SESSION_ID,
+        app_name=TEST_APP_ID,
+        user_id=TEST_USER_ID,
+        events=[],
+    )
+
+    invocation_context = self.runner._new_invocation_context(mock_session)
+
+    assert invocation_context.metadata is None
+
+  @pytest.mark.asyncio
+  async def test_run_async_passes_metadata_to_invocation_context(self):
+    """Test that run_async correctly passes metadata to before_model_callback."""
+    # Capture metadata received in callback
+    captured_metadata = None
+
+    def before_model_callback(callback_context, llm_request):
+      nonlocal captured_metadata
+      captured_metadata = llm_request.metadata
+      # Return a response to skip actual LLM call
+      return LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="Test response")]
+          )
+      )
+
+    # Create agent with before_model_callback
+    agent_with_callback = LlmAgent(
+        name="callback_agent",
+        model="gemini-2.0-flash",
+        before_model_callback=before_model_callback,
+    )
+
+    runner_with_callback = Runner(
+        app_name="test_app",
+        agent=agent_with_callback,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+    session = await self.session_service.create_session(
+        app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+    )
+
+    test_metadata = {"experiment_id": "exp-001", "variant": "B"}
+
+    async for event in runner_with_callback.run_async(
+        user_id=TEST_USER_ID,
+        session_id=TEST_SESSION_ID,
+        new_message=types.Content(
+            role="user", parts=[types.Part(text="Hello")]
+        ),
+        metadata=test_metadata,
+    ):
+      pass
+
+    # Verify metadata was passed to before_model_callback
+    assert captured_metadata is not None
+    assert captured_metadata == test_metadata
+    assert captured_metadata["experiment_id"] == "exp-001"
+    assert captured_metadata["variant"] == "B"
+
+  def test_metadata_field_in_invocation_context(self):
+    """Test that InvocationContext model accepts metadata field."""
+    mock_session = Session(
+        id=TEST_SESSION_ID,
+        app_name=TEST_APP_ID,
+        user_id=TEST_USER_ID,
+        events=[],
+    )
+
+    test_metadata = {"key1": "value1", "key2": 123}
+
+    # This should not raise a validation error
+    invocation_context = InvocationContext(
+        session_service=self.session_service,
+        invocation_id="test_inv_id",
+        agent=self.root_agent,
+        session=mock_session,
+        metadata=test_metadata,
+    )
+
+    assert invocation_context.metadata == test_metadata
+
+  def test_metadata_field_in_llm_request(self):
+    """Test that LlmRequest model accepts metadata field."""
+    test_metadata = {"context_key": "ctx123", "user_info": {"name": "test"}}
+
+    llm_request = LlmRequest(metadata=test_metadata)
+
+    assert llm_request.metadata == test_metadata
+    assert llm_request.metadata["context_key"] == "ctx123"
+    assert llm_request.metadata["user_info"]["name"] == "test"
+
+  def test_llm_request_without_metadata(self):
+    """Test that LlmRequest works without metadata."""
+    llm_request = LlmRequest()
+
+    assert llm_request.metadata is None
+
+  @pytest.mark.asyncio
+  async def test_empty_metadata_dict_not_converted_to_none(self):
+    """Test that empty dict {} is preserved and not converted to None."""
+    captured_metadata = None
+
+    def before_model_callback(callback_context, llm_request):
+      nonlocal captured_metadata
+      captured_metadata = llm_request.metadata
+      return LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="Test response")]
+          )
+      )
+
+    agent_with_callback = LlmAgent(
+        name="callback_agent",
+        model="gemini-2.0-flash",
+        before_model_callback=before_model_callback,
+    )
+
+    runner_with_callback = Runner(
+        app_name="test_app",
+        agent=agent_with_callback,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+    await self.session_service.create_session(
+        app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+    )
+
+    # Pass empty dict - should NOT become None
+    async for event in runner_with_callback.run_async(
+        user_id=TEST_USER_ID,
+        session_id=TEST_SESSION_ID,
+        new_message=types.Content(
+            role="user", parts=[types.Part(text="Hello")]
+        ),
+        metadata={},
+    ):
+      pass
+
+    # Empty dict should be preserved, not converted to None
+    assert captured_metadata is not None
+    assert captured_metadata == {}
+    assert isinstance(captured_metadata, dict)
+
+  @pytest.mark.asyncio
+  async def test_metadata_shallow_copy_isolation(self):
+    """Test that shallow copy isolates top-level changes but shares nested objects."""
+    # Track modifications made in callback
+    callback_received_metadata = None
+
+    def before_model_callback(callback_context, llm_request):
+      nonlocal callback_received_metadata
+      callback_received_metadata = llm_request.metadata
+      # Modify top-level key (should NOT affect original due to shallow copy)
+      llm_request.metadata["top_level_key"] = "modified_in_callback"
+      # Modify nested object (WILL affect original due to shallow copy)
+      llm_request.metadata["nested"]["inner_key"] = "modified_nested"
+      return LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="Test response")]
+          )
+      )
+
+    agent_with_callback = LlmAgent(
+        name="callback_agent",
+        model="gemini-2.0-flash",
+        before_model_callback=before_model_callback,
+    )
+
+    runner_with_callback = Runner(
+        app_name="test_app",
+        agent=agent_with_callback,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+    await self.session_service.create_session(
+        app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+    )
+
+    # Original metadata with nested mutable object
+    original_metadata = {
+        "top_level_key": "original_value",
+        "nested": {"inner_key": "original_nested"},
+    }
+
+    async for event in runner_with_callback.run_async(
+        user_id=TEST_USER_ID,
+        session_id=TEST_SESSION_ID,
+        new_message=types.Content(
+            role="user", parts=[types.Part(text="Hello")]
+        ),
+        metadata=original_metadata,
+    ):
+      pass
+
+    # Verify callback received metadata
+    assert callback_received_metadata is not None
+
+    # Top-level changes in callback should NOT affect original (shallow copy)
+    assert original_metadata["top_level_key"] == "original_value"
+
+    # Nested object changes in callback WILL affect original (shallow copy behavior)
+    assert original_metadata["nested"]["inner_key"] == "modified_nested"
+
+  def test_new_invocation_context_for_live_with_metadata(self):
+    """Test that _new_invocation_context_for_live correctly passes metadata."""
+    mock_session = Session(
+        id=TEST_SESSION_ID,
+        app_name=TEST_APP_ID,
+        user_id=TEST_USER_ID,
+        events=[],
+    )
+
+    test_metadata = {"user_id": "live_user", "trace_id": "live_trace"}
+    live_queue = LiveRequestQueue()
+    invocation_context = self.runner._new_invocation_context_for_live(
+        mock_session, live_request_queue=live_queue, metadata=test_metadata
+    )
+
+    assert invocation_context.metadata == test_metadata
+    assert invocation_context.metadata["user_id"] == "live_user"
+
+  @pytest.mark.asyncio
+  async def test_run_sync_passes_metadata(self):
+    """Test that sync run() correctly passes metadata to run_async()."""
+    captured_metadata = None
+
+    def before_model_callback(callback_context, llm_request):
+      nonlocal captured_metadata
+      captured_metadata = llm_request.metadata
+      return LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="Test response")]
+          )
+      )
+
+    agent_with_callback = LlmAgent(
+        name="callback_agent",
+        model="gemini-2.0-flash",
+        before_model_callback=before_model_callback,
+    )
+
+    runner_with_callback = Runner(
+        app_name="test_app",
+        agent=agent_with_callback,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+    await self.session_service.create_session(
+        app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+    )
+
+    test_metadata = {"sync_key": "sync_value"}
+
+    for event in runner_with_callback.run(
+        user_id=TEST_USER_ID,
+        session_id=TEST_SESSION_ID,
+        new_message=types.Content(
+            role="user", parts=[types.Part(text="Hello")]
+        ),
+        metadata=test_metadata,
+    ):
+      pass
+
+    assert captured_metadata is not None
+    assert captured_metadata["sync_key"] == "sync_value"
+
+  @pytest.mark.asyncio
+  async def test_run_live_passes_metadata_to_llm_request(self):
+    """Test that run_live() passes metadata through live pipeline to LlmRequest."""
+    import asyncio
+
+    # Create MockModel to capture LlmRequest
+    mock_model = testing_utils.MockModel.create(
+        responses=[
+            LlmResponse(
+                content=types.Content(
+                    role="model", parts=[types.Part(text="Live response")]
+                )
+            )
+        ]
+    )
+
+    agent_with_mock = LlmAgent(
+        name="live_mock_agent",
+        model=mock_model,
+    )
+
+    runner_with_mock = Runner(
+        app_name="test_app",
+        agent=agent_with_mock,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+    await self.session_service.create_session(
+        app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+    )
+
+    test_metadata = {"live_key": "live_value", "trace_id": "live_trace_123"}
+    live_queue = LiveRequestQueue()
+    live_queue.close()  # Close immediately to end the live session
+
+    async def consume_events():
+      async for event in runner_with_mock.run_live(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          live_request_queue=live_queue,
+          metadata=test_metadata,
+      ):
+        pass
+
+    try:
+      await asyncio.wait_for(consume_events(), timeout=2)
+    except asyncio.TimeoutError:
+      pass  # Expected - live session may not terminate cleanly
+
+    # Verify MockModel received LlmRequest with correct metadata
+    assert len(mock_model.requests) > 0
+    assert mock_model.requests[0].metadata is not None
+    assert mock_model.requests[0].metadata["live_key"] == "live_value"
+    assert mock_model.requests[0].metadata["trace_id"] == "live_trace_123"
 
 
 if __name__ == "__main__":
