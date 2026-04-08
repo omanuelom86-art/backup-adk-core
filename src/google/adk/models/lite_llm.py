@@ -1018,7 +1018,11 @@ async def _get_content(
       return _decode_inline_text_data(part.inline_data.data)
 
   content_objects = []
-  for part in parts_list:
+  for part in parts:
+    # Skip thought parts - these are model reasoning and should not be
+    # fed back as input in subsequent turns
+    if getattr(part, "thought", False):
+      continue
     if part.text:
       content_objects.append({
           "type": "text",
