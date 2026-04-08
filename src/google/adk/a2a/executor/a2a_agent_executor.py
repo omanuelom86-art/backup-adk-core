@@ -42,6 +42,7 @@ from ...utils.context_utils import Aclosing
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from ..converters.request_converter import AgentRunRequest
 from ..converters.utils import _get_adk_metadata_key
+from ..converters.utils import _to_a2a_context_id
 from ..experimental import a2a_experimental
 from .a2a_agent_executor_impl import _A2aAgentExecutor as ExecutorImpl
 from .config import A2aAgentExecutorConfig
@@ -52,6 +53,15 @@ from .utils import execute_after_event_interceptors
 from .utils import execute_before_agent_interceptors
 
 logger = logging.getLogger('google_adk.' + __name__)
+
+
+class _HandleRequestErrorWithContextId(Exception):
+  """Carries response context ID for error events emitted from execute()."""
+
+  def __init__(self, *, context_id: str, cause: Exception):
+    super().__init__(str(cause))
+    self.context_id = context_id
+    self.cause = cause
 
 
 @a2a_experimental
@@ -151,28 +161,15 @@ class A2aAgentExecutor(AgentExecutor):
     context = await execute_before_agent_interceptors(
         context, self._config.execute_interceptors
     )
-
-    # for new task, create a task submitted event
-    if not context.current_task:
-      await event_queue.enqueue_event(
-          TaskStatusUpdateEvent(
-              task_id=context.task_id,
-              status=TaskStatus(
-                  state=TaskState.submitted,
-                  message=context.message,
-                  timestamp=datetime.fromtimestamp(
-                      platform_time.get_time(), tz=timezone.utc
-                  ).isoformat(),
-              ),
-              context_id=context.context_id,
-              final=False,
-          )
-      )
-
     # Handle the request and publish updates to the event queue
     try:
       await self._handle_request(context, event_queue)
     except Exception as e:
+      failure_context_id = context.context_id
+      if isinstance(e, _HandleRequestErrorWithContextId):
+        failure_context_id = e.context_id
+        e = e.cause
+
       logger.error('Error handling A2A request: %s', e, exc_info=True)
       # Publish failure event
       try:
@@ -190,7 +187,7 @@ class A2aAgentExecutor(AgentExecutor):
                         parts=[TextPart(text=str(e))],
                     ),
                 ),
-                context_id=context.context_id,
+                context_id=failure_context_id,
                 final=True,
             )
         )
@@ -215,114 +212,157 @@ class A2aAgentExecutor(AgentExecutor):
 
     # ensure the session exists
     session = await self._prepare_session(context, run_request, runner)
-
-    # create invocation context
-    invocation_context = runner._new_invocation_context(
-        session=session,
-        new_message=run_request.new_message,
-        run_config=run_request.run_config,
-    )
-
-    executor_context = ExecutorContext(
-        app_name=runner.app_name,
-        user_id=run_request.user_id,
-        session_id=run_request.session_id,
+    response_context_id = self._get_response_context_id(
+        context=context,
         runner=runner,
+        run_request=run_request,
+        session_id=session.id,
     )
+    try:
 
-    # publish the task working event
-    await event_queue.enqueue_event(
-        TaskStatusUpdateEvent(
+      # for new task, create a task submitted event
+      if not context.current_task:
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=context.task_id,
+                status=TaskStatus(
+                    state=TaskState.submitted,
+                    message=context.message,
+                    timestamp=datetime.fromtimestamp(
+                        platform_time.get_time(), tz=timezone.utc
+                    ).isoformat(),
+                ),
+                context_id=response_context_id,
+                final=False,
+            )
+        )
+
+      # create invocation context
+      invocation_context = runner._new_invocation_context(
+          session=session,
+          new_message=run_request.new_message,
+          run_config=run_request.run_config,
+      )
+
+      executor_context = ExecutorContext(
+          app_name=runner.app_name,
+          user_id=run_request.user_id,
+          session_id=run_request.session_id,
+          runner=runner,
+      )
+
+      # publish the task working event
+      await event_queue.enqueue_event(
+          TaskStatusUpdateEvent(
+              task_id=context.task_id,
+              status=TaskStatus(
+                  state=TaskState.working,
+                  timestamp=datetime.fromtimestamp(
+                      platform_time.get_time(), tz=timezone.utc
+                  ).isoformat(),
+              ),
+              context_id=response_context_id,
+              final=False,
+              metadata={
+                  _get_adk_metadata_key('app_name'): runner.app_name,
+                  _get_adk_metadata_key('user_id'): run_request.user_id,
+                  _get_adk_metadata_key('session_id'): run_request.session_id,
+              },
+          )
+      )
+
+      task_result_aggregator = TaskResultAggregator()
+      async with Aclosing(runner.run_async(**vars(run_request))) as agen:
+        async for adk_event in agen:
+          for a2a_event in self._config.event_converter(
+              adk_event,
+              invocation_context,
+              context.task_id,
+              response_context_id,
+              self._config.gen_ai_part_converter,
+          ):
+            a2a_event = await execute_after_event_interceptors(
+                a2a_event,
+                executor_context,
+                adk_event,
+                self._config.execute_interceptors,
+            )
+            if a2a_event is None:
+              continue
+
+            task_result_aggregator.process_event(a2a_event)
+            await event_queue.enqueue_event(a2a_event)
+
+      # publish the task result event - this is final
+      if (
+          task_result_aggregator.task_state == TaskState.working
+          and task_result_aggregator.task_status_message is not None
+          and task_result_aggregator.task_status_message.parts
+      ):
+        # if task is still working properly, publish the artifact update event as
+        # the final result according to a2a protocol.
+        await event_queue.enqueue_event(
+            TaskArtifactUpdateEvent(
+                task_id=context.task_id,
+                last_chunk=True,
+                context_id=response_context_id,
+                artifact=Artifact(
+                    artifact_id=platform_uuid.new_uuid(),
+                    parts=task_result_aggregator.task_status_message.parts,
+                ),
+            )
+        )
+        # public the final status update event
+        final_event = TaskStatusUpdateEvent(
             task_id=context.task_id,
             status=TaskStatus(
-                state=TaskState.working,
+                state=TaskState.completed,
                 timestamp=datetime.fromtimestamp(
                     platform_time.get_time(), tz=timezone.utc
                 ).isoformat(),
             ),
-            context_id=context.context_id,
-            final=False,
-            metadata={
-                _get_adk_metadata_key('app_name'): runner.app_name,
-                _get_adk_metadata_key('user_id'): run_request.user_id,
-                _get_adk_metadata_key('session_id'): run_request.session_id,
-            },
+            context_id=response_context_id,
+            final=True,
         )
-    )
+      else:
+        final_event = TaskStatusUpdateEvent(
+            task_id=context.task_id,
+            status=TaskStatus(
+                state=task_result_aggregator.task_state,
+                timestamp=datetime.fromtimestamp(
+                    platform_time.get_time(), tz=timezone.utc
+                ).isoformat(),
+                message=task_result_aggregator.task_status_message,
+            ),
+            context_id=response_context_id,
+            final=True,
+        )
 
-    task_result_aggregator = TaskResultAggregator()
-    async with Aclosing(runner.run_async(**vars(run_request))) as agen:
-      async for adk_event in agen:
-        for a2a_event in self._config.event_converter(
-            adk_event,
-            invocation_context,
-            context.task_id,
-            context.context_id,
-            self._config.gen_ai_part_converter,
-        ):
-          a2a_event = await execute_after_event_interceptors(
-              a2a_event,
-              executor_context,
-              adk_event,
-              self._config.execute_interceptors,
-          )
-          if a2a_event is None:
-            continue
-
-          task_result_aggregator.process_event(a2a_event)
-          await event_queue.enqueue_event(a2a_event)
-
-    # publish the task result event - this is final
-    if (
-        task_result_aggregator.task_state == TaskState.working
-        and task_result_aggregator.task_status_message is not None
-        and task_result_aggregator.task_status_message.parts
-    ):
-      # if task is still working properly, publish the artifact update event as
-      # the final result according to a2a protocol.
-      await event_queue.enqueue_event(
-          TaskArtifactUpdateEvent(
-              task_id=context.task_id,
-              last_chunk=True,
-              context_id=context.context_id,
-              artifact=Artifact(
-                  artifact_id=platform_uuid.new_uuid(),
-                  parts=task_result_aggregator.task_status_message.parts,
-              ),
-          )
+      final_event = await execute_after_agent_interceptors(
+          executor_context,
+          final_event,
+          self._config.execute_interceptors,
       )
-      # public the final status update event
-      final_event = TaskStatusUpdateEvent(
-          task_id=context.task_id,
-          status=TaskStatus(
-              state=TaskState.completed,
-              timestamp=datetime.fromtimestamp(
-                  platform_time.get_time(), tz=timezone.utc
-              ).isoformat(),
-          ),
-          context_id=context.context_id,
-          final=True,
-      )
-    else:
-      final_event = TaskStatusUpdateEvent(
-          task_id=context.task_id,
-          status=TaskStatus(
-              state=task_result_aggregator.task_state,
-              timestamp=datetime.fromtimestamp(
-                  platform_time.get_time(), tz=timezone.utc
-              ).isoformat(),
-              message=task_result_aggregator.task_status_message,
-          ),
-          context_id=context.context_id,
-          final=True,
-      )
+      await event_queue.enqueue_event(final_event)
+    except Exception as e:
+      raise _HandleRequestErrorWithContextId(
+          context_id=response_context_id, cause=e
+      ) from e
 
-    final_event = await execute_after_agent_interceptors(
-        executor_context,
-        final_event,
-        self._config.execute_interceptors,
-    )
-    await event_queue.enqueue_event(final_event)
+  def _get_response_context_id(
+      self,
+      *,
+      context: RequestContext,
+      runner: Runner,
+      run_request: AgentRunRequest,
+      session_id: str,
+  ) -> str:
+    try:
+      return _to_a2a_context_id(
+          runner.app_name, run_request.user_id, session_id
+      )
+    except ValueError:
+      return context.context_id
 
   async def _prepare_session(
       self,
@@ -330,10 +370,18 @@ class A2aAgentExecutor(AgentExecutor):
       run_request: AgentRunRequest,
       runner: Runner,
   ):
-
     session_id = run_request.session_id
-    # create a new session if not exists
     user_id = run_request.user_id
+    if not session_id:
+      session = await runner.session_service.create_session(
+          app_name=runner.app_name,
+          user_id=user_id,
+          state={},
+      )
+      run_request.session_id = session.id
+      return session
+
+    # create a new session if not exists
     session = await runner.session_service.get_session(
         app_name=runner.app_name,
         user_id=user_id,
