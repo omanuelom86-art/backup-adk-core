@@ -46,6 +46,7 @@ from .shared import DEFAULT_MAX_KEY_LENGTH
 from .shared import DEFAULT_MAX_VARCHAR_LENGTH
 from .shared import DynamicJSON
 from .shared import PreciseTimestamp
+from .shared import _pydantic_serialization_fallback
 
 
 class Base(DeclarativeBase):
@@ -217,7 +218,11 @@ class StorageEvent(Base):
         app_name=session.app_name,
         user_id=session.user_id,
         timestamp=datetime.fromtimestamp(event.timestamp),
-        event_data=event.model_dump(exclude_none=True, mode="json"),
+        event_data=event.model_dump(
+            exclude_none=True,
+            mode="json",
+            fallback=_pydantic_serialization_fallback,
+        ),
     )
 
   def to_event(self) -> Event:
