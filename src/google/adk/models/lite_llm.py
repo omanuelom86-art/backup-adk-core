@@ -1607,11 +1607,15 @@ def _model_response_to_generate_content_response(
 ) -> LlmResponse:
   """Converts a litellm response to LlmResponse. Also adds usage metadata.
 
+  When a response has no message (e.g., turn ends with only tool calls),
+  returns an empty LlmResponse with finish_reason and usage_metadata if
+  available, instead of raising ValueError.
+
   Args:
     response: The model response.
 
   Returns:
-    The LlmResponse.
+    The LlmResponse. May have empty content if message is None.
   """
   _ensure_litellm_imported()
 
@@ -1622,17 +1626,25 @@ def _model_response_to_generate_content_response(
     message = first_choice.get("message", None)
     finish_reason = first_choice.get("finish_reason", None)
 
-  if not message:
-    raise ValueError("No message in response")
+  # Handle case where message is None or empty (valid when turn ends with
+  # tool calls only). Create empty LlmResponse instead of raising error.
+  if message:
+    thought_parts = _convert_reasoning_value_to_parts(
+        _extract_reasoning_value(message)
+    )
+    llm_response = _message_to_generate_content_response(
+        message,
+        model_version=response.model,
+        thought_parts=thought_parts or None,
+    )
+  else:
+    # Create empty LlmResponse when message is None or empty
+    llm_response = LlmResponse(
+        content=types.Content(role="model", parts=[]),
+        model_version=response.model,
+    )
 
-  thought_parts = _convert_reasoning_value_to_parts(
-      _extract_reasoning_value(message)
-  )
-  llm_response = _message_to_generate_content_response(
-      message,
-      model_version=response.model,
-      thought_parts=thought_parts or None,
-  )
+  # Common logic for finish_reason and usage_metadata
   if finish_reason:
     # If LiteLLM already provides a FinishReason enum (e.g., for Gemini), use
     # it directly. Otherwise, map the finish_reason string to the enum.
