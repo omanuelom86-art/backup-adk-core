@@ -1975,9 +1975,23 @@ class AdkWebServer:
                     "Generated event in agent run streaming: %s", sse_event
                 )
                 yield f"data: {sse_event}\n\n"
-          except Exception as e:
-            logger.exception("Error in event_generator: %s", e)
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+          # Send termination signal after all events have been streamed
+          yield "data: [DONE]\n\n"
+        except Exception as e:
+          logger.exception("Error in event_generator: %s", e)
+          # Yield a proper Event object for the error
+          error_event = Event(
+              author="system",
+              content=types.Content(
+                  role="model", parts=[types.Part(text=f"Error: {e}")]
+              ),
+          )
+          yield (
+              "data:"
+              f" {error_event.model_dump_json(by_alias=True, exclude_none=True)}\n\n"
+          )
+          yield "data: [DONE]\n\n"
 
       # Returns a streaming response with the proper media type for SSE
       return StreamingResponse(
