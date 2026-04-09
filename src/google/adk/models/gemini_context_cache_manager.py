@@ -115,7 +115,9 @@ class GeminiContextCacheManager:
           )
           if cache_metadata:
             self._apply_cache_to_request(
-                llm_request, cache_metadata.cache_name, cache_contents_count
+                llm_request,
+                cache_metadata.cache_name,
+                cache_contents_count,
             )
             return cache_metadata
 
@@ -127,6 +129,7 @@ class GeminiContextCacheManager:
         fingerprint_for_all = self._generate_cache_fingerprint(
             llm_request, total_contents_count
         )
+
         return CacheMetadata(
             fingerprint=fingerprint_for_all,
             contents_count=total_contents_count,
@@ -385,6 +388,13 @@ class GeminiContextCacheManager:
       # Add tool config if present
       if llm_request.config and llm_request.config.tool_config:
         cache_config.tool_config = llm_request.config.tool_config
+
+      # Pass through HTTP options (e.g. timeout) from cache config
+      if (
+          llm_request.cache_config
+          and llm_request.cache_config.create_http_options
+      ):
+        cache_config.http_options = llm_request.cache_config.create_http_options
 
       span.set_attribute("cache_contents_count", cache_contents_count)
       span.set_attribute("model", llm_request.model)
