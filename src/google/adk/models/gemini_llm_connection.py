@@ -233,7 +233,6 @@ class GeminiLlmConnection(BaseLlmConnection):
           if content and content.parts:
             llm_response = LlmResponse(
                 content=content,
-                interrupted=message.server_content.interrupted,
                 model_version=self._model_version,
             )
             # grounding_metadata is yielded again at turn_complete,
@@ -355,11 +354,10 @@ class GeminiLlmConnection(BaseLlmConnection):
             if text:
               yield self.__build_full_text_response(text)
               text = ''
-            else:
-              yield LlmResponse(
-                  interrupted=message.server_content.interrupted,
-                  model_version=self._model_version,
-              )
+            yield LlmResponse(
+                interrupted=message.server_content.interrupted,
+                model_version=self._model_version,
+            )
         if message.tool_call:
           logger.debug('Received tool call: %s', message.tool_call)
           if text:
