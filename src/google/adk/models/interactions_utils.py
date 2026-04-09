@@ -1013,9 +1013,18 @@ async def generate_content_via_interactions(
       # Log the streaming event
       logger.debug(build_interactions_event_log(event))
 
-      # Extract interaction ID from event if available
-      if hasattr(event, 'id') and event.id:
-        current_interaction_id = event.id
+      # Extract interaction ID from event if available.
+      # SSE events carry the ID in different attributes depending on type:
+      #   - InteractionStartEvent/CompleteEvent: event.interaction.id
+      #   - InteractionStatusUpdate: event.interaction_id
+      if (
+          hasattr(event, 'interaction')
+          and hasattr(event.interaction, 'id')
+          and event.interaction.id
+      ):
+        current_interaction_id = event.interaction.id
+      elif hasattr(event, 'interaction_id') and event.interaction_id:
+        current_interaction_id = event.interaction_id
       llm_response = convert_interaction_event_to_llm_response(
           event, aggregated_parts, current_interaction_id
       )
