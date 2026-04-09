@@ -24,6 +24,7 @@ import contextvars
 import copy
 import functools
 import inspect
+import json
 import logging
 import threading
 from typing import Any
@@ -1123,6 +1124,9 @@ def __build_response_event(
     tool_context: ToolContext,
     invocation_context: InvocationContext,
 ) -> Event:
+  # Capture the raw result for display purposes before any normalization.
+  display_result = function_result
+
   # Specs requires the result to be a dict.
   if not isinstance(function_result, dict):
     function_result = {'result': function_result}
@@ -1144,6 +1148,17 @@ def __build_response_event(
       role='user',
       parts=[part_function_response],
   )
+
+  # When summarization is skipped, ensure a displayable text part is added.
+  if tool_context.actions.skip_summarization and 'error' not in function_result:
+    if display_result is not None:
+      if isinstance(display_result, str):
+        result_text = display_result
+      else:
+        result_text = json.dumps(
+            display_result, ensure_ascii=False, default=str
+        )
+      content.parts.append(types.Part.from_text(text=result_text))
 
   function_response_event = Event(
       invocation_id=invocation_context.invocation_id,
