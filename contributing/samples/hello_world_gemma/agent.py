@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# This sample uses the `Gemma` class, which provides workarounds for Gemma 3's
+# lack of native function calling. For Gemma 4+, use `Gemini` directly —
+# see the hello_world_gemma4/ sample.
 
 import random
 
