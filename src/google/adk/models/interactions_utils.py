@@ -56,6 +56,41 @@ logger = logging.getLogger('google_adk.' + __name__)
 _NEW_LINE = '\n'
 
 
+def _extract_event_id_from_interaction_event(
+    event: 'InteractionSSEEvent',
+) -> Optional[str]:
+  """Extract the SDK event identifier from an interactions SSE event."""
+  event_id = getattr(event, 'event_id', None)
+  if isinstance(event_id, str):
+    return event_id
+
+  legacy_event_id = getattr(event, 'id', None)
+  if isinstance(legacy_event_id, str):
+    return legacy_event_id
+
+  return None
+
+
+def _extract_interaction_id_from_event(
+    event: 'InteractionSSEEvent',
+) -> Optional[str]:
+  """Extract the interaction chain identifier from an SSE event."""
+  interaction = getattr(event, 'interaction', None)
+  interaction_id = getattr(interaction, 'id', None)
+  if isinstance(interaction_id, str):
+    return interaction_id
+
+  event_interaction_id = getattr(event, 'interaction_id', None)
+  if isinstance(event_interaction_id, str):
+    return event_interaction_id
+
+  legacy_interaction_id = getattr(event, 'id', None)
+  if isinstance(legacy_interaction_id, str):
+    return legacy_interaction_id
+
+  return None
+
+
 def convert_part_to_interaction_content(part: types.Part) -> Optional[dict]:
   """Convert a types.Part to an interaction content dict.
 
@@ -154,12 +189,12 @@ def convert_part_to_interaction_content(part: types.Part) -> Optional[dict]:
   elif part.thought:
     # part.thought is a boolean indicating this is a thought part
     # ThoughtContentParam expects 'signature' (base64 encoded bytes)
-    result: dict[str, Any] = {'type': 'thought'}
+    thought_content: dict[str, Any] = {'type': 'thought'}
     if part.thought_signature is not None:
-      result['signature'] = base64.b64encode(part.thought_signature).decode(
-          'utf-8'
-      )
-    return result
+      thought_content['signature'] = base64.b64encode(
+          part.thought_signature
+      ).decode('utf-8')
+    return thought_content
   elif part.code_execution_result is not None:
     is_error = part.code_execution_result.outcome in (
         types.Outcome.OUTCOME_FAILED,
@@ -487,6 +522,7 @@ def convert_interaction_event_to_llm_response(
   from .llm_response import LlmResponse
 
   event_type = getattr(event, 'event_type', None)
+  interaction_id = interaction_id or _extract_interaction_id_from_event(event)
 
   if event_type == 'content.delta':
     delta = event.delta
@@ -565,9 +601,10 @@ def convert_interaction_event_to_llm_response(
           interaction_id=interaction_id,
       )
 
-  elif event_type == 'interaction':
-    # Final interaction event with complete data
-    return convert_interaction_to_llm_response(event)
+  elif event_type in ('interaction.complete', 'interaction'):
+    # Final interaction event with complete data.
+    interaction = getattr(event, 'interaction', event)
+    return convert_interaction_to_llm_response(interaction)
 
   elif event_type == 'interaction.status_update':
     status = getattr(event, 'status', None)
@@ -834,7 +871,7 @@ def build_interactions_event_log(event: InteractionSSEEvent) -> str:
     A formatted log string describing the event.
   """
   event_type = getattr(event, 'event_type', 'unknown')
-  event_id = getattr(event, 'id', None)
+  event_id = _extract_event_id_from_interaction_event(event)
 
   details = []
 
@@ -1014,8 +1051,9 @@ async def generate_content_via_interactions(
       logger.debug(build_interactions_event_log(event))
 
       # Extract interaction ID from event if available
-      if hasattr(event, 'id') and event.id:
-        current_interaction_id = event.id
+      current_interaction_id = (
+          _extract_interaction_id_from_event(event) or current_interaction_id
+      )
       llm_response = convert_interaction_event_to_llm_response(
           event, aggregated_parts, current_interaction_id
       )
