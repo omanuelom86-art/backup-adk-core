@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import secrets
 from typing import TYPE_CHECKING
 
+from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi.openapi.models import SecurityBase
 
 from .auth_credential import AuthCredential
@@ -69,7 +71,7 @@ class AuthHandler:
     state[credential_key] = await self.exchange_auth_token()
 
   def _validate(self) -> None:
-    if not self.auth_scheme:
+    if not self.auth_config.auth_scheme:
       raise ValueError("auth_scheme is empty.")
 
   def get_auth_response(self, state: State) -> AuthCredential:
@@ -158,6 +160,9 @@ class AuthHandler:
 
     auth_scheme = self.auth_config.auth_scheme
     auth_credential = self.auth_config.raw_auth_credential
+    if not auth_credential or not auth_credential.oauth2:
+      raise ValueError("OAuth2 auth_credential with oauth2 config is required.")
+    oauth2_credential = auth_credential.oauth2
 
     if isinstance(auth_scheme, OpenIdConnectWithConfig):
       authorization_endpoint = auth_scheme.authorization_endpoint
@@ -186,23 +191,36 @@ class AuthHandler:
       scopes = list(scopes.keys())
 
     client = OAuth2Session(
-        auth_credential.oauth2.client_id,
-        auth_credential.oauth2.client_secret,
+        oauth2_credential.client_id,
+        oauth2_credential.client_secret,
         scope=" ".join(scopes),
-        redirect_uri=auth_credential.oauth2.redirect_uri,
+        redirect_uri=oauth2_credential.redirect_uri,
     )
     params = {
         "access_type": "offline",
         "prompt": "consent",
     }
-    if auth_credential.oauth2.audience:
-      params["audience"] = auth_credential.oauth2.audience
+    if oauth2_credential.audience:
+      params["audience"] = oauth2_credential.audience
+    code_challenge_method = oauth2_credential.code_challenge_method
+    if code_challenge_method:
+      if not oauth2_credential.code_verifier:
+        oauth2_credential.code_verifier = secrets.token_urlsafe(64)
+      params["code_challenge_method"] = code_challenge_method
+      if code_challenge_method == "S256":
+        params["code_challenge"] = create_s256_code_challenge(
+            oauth2_credential.code_verifier
+        )
+      else:
+        params["code_challenge"] = oauth2_credential.code_verifier
+
     uri, state = client.create_authorization_url(
         url=authorization_endpoint, **params
     )
 
     exchanged_auth_credential = auth_credential.model_copy(deep=True)
-    exchanged_auth_credential.oauth2.auth_uri = uri
-    exchanged_auth_credential.oauth2.state = state
+    if exchanged_auth_credential.oauth2:
+      exchanged_auth_credential.oauth2.auth_uri = uri
+      exchanged_auth_credential.oauth2.state = state
 
     return exchanged_auth_credential
